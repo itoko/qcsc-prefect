@@ -253,6 +253,16 @@ def _compute_excitation_counts(ci_strings: np.ndarray, num_elec: int) -> dict[st
     }
 
 
+def _spin_square_spin_summed(rdm2_prqs: np.ndarray, n_elec: int) -> tuple[float, float]:
+    """<S^2> of an M_S = 0 state from its spin-summed 2-RDM (Plan QR, RHF path; the RHF build writes only
+    rdm2.txt). Storage prqs: rdm2[p, r, q, s] = sum_{st} <p^+_s r^+_t s_t q_s>. With N electrons,
+    <S^2> = -N(N-4)/4 - 1/2 sum_pq rdm2[p, q, q, p] (the pqqp contraction reads the same in prqs and pqrs).
+    Also returns the trace sum_pq rdm2[p, q, p, q] (= N(N-1) for a correct, normalized RDM)."""
+    g = np.asarray(rdm2_prqs, dtype=np.float64)
+    s2 = -n_elec * (n_elec - 4) / 4.0 - 0.5 * float(np.einsum("pqqp->", g))
+    return s2, float(np.einsum("pqpq->", g))
+
+
 def _excitation_summary(ci_strings: np.ndarray, num_elec: int) -> str:
     """Summarize a determinant list by excitation level from Hartree-Fock.
 
@@ -1107,6 +1117,20 @@ def walker_sqd(
                     recovery_step + 1, n_recovery_steps, _s2,
                     float(np.sqrt(max(_s2, 0.0) + 0.25) - 0.5),
                     "identity" if elec_props.ab_overlap is None else "file/rotated",
+                )
+            except Exception as _s2_exc:
+                logger.warning("[diag] recovery %d/%d <S^2> skipped (%s)",
+                               recovery_step + 1, n_recovery_steps, _s2_exc)
+        elif (not elec_props.unrestricted and step_sbd_result is not None
+              and getattr(step_sbd_result, "rdm2_spin_summed", None) is not None):
+            # RHF path (Plan QR): <S^2> from the spin-summed 2-RDM, for M_S = 0.
+            try:
+                _n_el = int(num_elec_a + num_elec_b)
+                _s2, _tr = _spin_square_spin_summed(step_sbd_result.rdm2_spin_summed, _n_el)
+                logger.info(
+                    "[diag] recovery %d/%d <S^2> = %.6f (S = %.4f; spin-summed 2-RDM, trace %.3f vs N(N-1) = %d)",
+                    recovery_step + 1, n_recovery_steps, _s2,
+                    float(np.sqrt(max(_s2, 0.0) + 0.25) - 0.5), _tr, _n_el * (_n_el - 1),
                 )
             except Exception as _s2_exc:
                 logger.warning("[diag] recovery %d/%d <S^2> skipped (%s)",

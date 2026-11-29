@@ -763,3 +763,24 @@ def test_rhf_fock_inject_keeps_protected(ham_r, monkeypatch):
     np.testing.assert_array_equal(fa, fb)
     assert set(prot.tolist()) <= set(fa.tolist()) and set(cur[:13].tolist()) <= set(fa.tolist())
     assert len(set(fa.tolist()) - set(cur.tolist())) == 6 and len(fa) == len(cur)
+
+
+def test_spin_square_from_spin_summed_rdm2():
+    """Plan QR: <S^2> of M_S = 0 states (singlets, triplets, a mixture) from the spin-summed 2-RDM in prqs storage."""
+    from pyscf import fci
+
+    from sbd.sqd import _spin_square_spin_summed
+
+    rng = np.random.default_rng(4)
+    n = 4
+    h1 = rng.standard_normal((n, n)); h1 = h1 + h1.T
+    g = _sym_eri(n, rng)
+    cis = fci.direct_spin1.FCI(); cis.nroots = 5
+    _, cs = cis.kernel(h1, g, n, (2, 2))
+    mix = sum(rng.standard_normal() * c for c in cs)
+    for c in list(cs) + [mix / np.linalg.norm(mix)]:
+        ref, _ = fci.spin_op.spin_square0(c, n, (2, 2))
+        _, dm2 = fci.direct_spin1.make_rdm12(c, n, (2, 2))       # dm2[p,q,r,s] = <p+ r+ s q>
+        prqs = dm2.transpose(0, 2, 1, 3)                          # sbd: rdm2[p,r,q,s] = <p+ r+ s q>
+        s2, tr = _spin_square_spin_summed(prqs, 4)
+        assert s2 == pytest.approx(ref, abs=1e-10) and tr == pytest.approx(4 * 3, abs=1e-10)
