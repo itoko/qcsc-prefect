@@ -32,6 +32,7 @@ from .np_type_extension import (
 )
 from .solver_job import SBDResult, SBDSolverJob
 from .prefect_qiskit_patch import apply_twirling_patch
+from .hw_mitigation import apply_measure_flip, flip_bitarray, prepare_isa
 from .transpile_custom import (
     find_optimal_layout,
     transpile_circuit,
@@ -340,7 +341,23 @@ def walker_sqd(
             n_lucj_layers=circuit_params.n_lucj_layers,
             use_reset_mitigation=circuit_params.use_reset_mitigation,
         )
-        if circuit_params.use_error_aware_layout:
+        if circuit_params.fixed_layout_file:
+            # Opt-in (sbd/hw_mitigation.py): the given layout kept as is, broken edges dropped,
+            # optionally rzz/cz chosen per edge. Replaces the error-aware / Sabre layout below.
+            transpile_start = perf_counter()
+            isa_circuit = prepare_isa(
+                vir_circuit,
+                target,
+                circuit_params,
+                norb=elec_props.num_orbitals,
+                logger=logger,
+            )
+            logger.info(
+                "Completed fixed-layout ISA transpilation for %s in %.2fs.",
+                runtime.resource_name,
+                perf_counter() - transpile_start,
+            )
+        elif circuit_params.use_error_aware_layout:
             # LUCJ-aware, error-aware mapping (ffsim generate_lucj_pass_manager): requests the
             # alpha-beta coupling pairs in priority order + drops high-2q/readout-error qubits.
             # Replaces the noise-only Sabre search below.
@@ -401,6 +418,15 @@ def walker_sqd(
                 runtime.resource_name,
                 perf_counter() - transpile_start,
             )
+        # Opt-in measure flip (sbd/hw_mitigation.py): only when the HF state has more 1s than 0s.
+        # The sampled meas bits are flipped back below, after reset mitigation.
+        isa_circuit, measure_flipped = apply_measure_flip(
+            isa_circuit,
+            circuit_params,
+            norb=elec_props.num_orbitals,
+            nelec=elec_props.num_electrons,
+            logger=logger,
+        )
         # Shot batching: reach a large effective shot count by submitting K smaller sampler jobs
         # and mixing them, instead of one huge job (which times out / can exceed IBM's per-job
         # cap). n_shot_batches lives at the TOP LEVEL of the options dict (not inside params, which
@@ -464,6 +490,8 @@ def walker_sqd(
                     batch_array = BitArray.from_samples(kept, num_bits=meas_bits.num_bits)
             else:
                 batch_array = meas_bits
+            if measure_flipped:
+                batch_array = flip_bitarray(batch_array)
             batch_arrays.append(batch_array)
             raw_shot_total += int(meas_bits.num_shots)
             kept_shot_total += int(batch_array.num_shots)

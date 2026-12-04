@@ -19,6 +19,13 @@ the patched model so validation keeps ``twirling`` instead of discarding it. Imp
 early (create_blocks.py does), and call ``apply_twirling_patch()``. Idempotent and side-effect-free
 beyond the two model rebuilds. Gate twirling stays a caller decision -- keep it OFF for fractional
 LUCJ gates (IBM error 1519); measure twirling is the one we actually want ON.
+
+``dynamical_decoupling.skip_reset_qubits`` (create_blocks.py --dd-skip-reset-qubits) has
+the same gap: prefect_qiskit's ``DynamicalDecoupling`` model has only ``enable`` / ``sequence_type`` /
+``extra_slack_distribution`` / ``scheduling_method``. The rebuilt ``Options`` therefore also points
+``dynamical_decoupling`` at a ``DynamicalDecoupling`` subclass with ``skip_reset_qubits: bool | None``,
+so the key survives schema validation like ``twirling`` (the 0.2.0 client in the local venv validates
+and then sends the raw params, where the key passes anyway).
 """
 
 from __future__ import annotations
@@ -68,12 +75,22 @@ def apply_twirling_patch() -> bool:
     # the annotation namespace so no forward-ref resolution is needed.
     from typing import Optional
 
+    annotations = {"twirling": Optional[Twirling]}
     ns = {
         "__module__": Options.__module__,
-        "__annotations__": {"twirling": Optional[Twirling]},
         "twirling": Field(default=None),
         "model_config": ConfigDict(extra="allow"),
     }
+    DynamicalDecoupling = getattr(models, "DynamicalDecoupling", None)
+    if DynamicalDecoupling is not None and "skip_reset_qubits" not in DynamicalDecoupling.model_fields:
+        patched_dd = type("DynamicalDecoupling", (DynamicalDecoupling,), {
+            "__module__": DynamicalDecoupling.__module__,
+            "__annotations__": {"skip_reset_qubits": Optional[bool]},
+            "skip_reset_qubits": Field(default=None),
+        })
+        annotations["dynamical_decoupling"] = Optional[patched_dd]
+        ns["dynamical_decoupling"] = Field(default=None)
+    ns["__annotations__"] = annotations
     patched_options = type("Options", (Options,), ns)
 
     # Re-point the module attribute and the SamplerV2Schema field so validation uses the patched

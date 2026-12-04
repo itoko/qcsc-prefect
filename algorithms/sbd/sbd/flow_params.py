@@ -4,7 +4,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class CircuitParameters(BaseModel):
@@ -130,6 +130,51 @@ class CircuitParameters(BaseModel):
         ),
         title="UCJ Compressed-DF Optimize",
     )
+
+    # ── Opt-in hardware error reduction (sbd/hw_mitigation.py; all off by default) ───────────
+    fixed_layout_file: str | None = Field(
+        default=None,
+        description=(
+            "JSON with the physical qubit of each circuit qubit (alpha c = c, beta c = norb + c): a list "
+            "or a dict with 'physical'. Transpiles with that layout kept (VF2PostLayout off), after "
+            "dropping 2q edges with error >= broken_edge_error; replaces the error-aware / Sabre layout."
+        ),
+        title="Fixed Layout File",
+    )
+
+    broken_edge_error: float = Field(
+        default=1.0,
+        description="With fixed_layout_file: 2q edges with error >= this are not used by routing.",
+        title="Broken Edge Error",
+        gt=0.0,
+        le=1.0,
+    )
+
+    gate_split: bool = Field(
+        default=False,
+        description=(
+            "With fixed_layout_file and a fractional-gate target: per edge, keep rzz only where it beats "
+            "cz (same-spin neighbour edges: err(rzz) < err(cz); on-site alpha-beta edges: "
+            "err(rzz) < 2 err(cz); other edges: cz only)."
+        ),
+        title="Gate Split (rzz vs cz)",
+    )
+
+    measure_flip: bool = Field(
+        default=False,
+        description=(
+            "X before each meas measurement and the sampled bits flipped back, so occupied qubits are "
+            "read as |0>. Applied only when the Hartree-Fock state has more 1s than 0s "
+            "(N_alpha + N_beta > norb); the reset-mitigation test register is not flipped."
+        ),
+        title="Measure Flip",
+    )
+
+    @model_validator(mode="after")
+    def _check_hw_options(self) -> "CircuitParameters":
+        if self.gate_split and not self.fixed_layout_file:
+            raise ValueError("gate_split needs fixed_layout_file")
+        return self
 
 
 class DEParameters(BaseModel):

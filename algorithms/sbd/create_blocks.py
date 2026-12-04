@@ -168,6 +168,17 @@ def _parse_args() -> argparse.Namespace:
         help="Dynamical-decoupling pulse sequence (default XY4 when DD is enabled).",
     )
     parser.add_argument(
+        "--dd-skip-reset-qubits",
+        dest="dd_skip_reset_qubits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "With --dynamical-decoupling: no DD on qubits that are idle from the reset-mitigation "
+            "test measurement until their first gate (SamplerV2 skip_reset_qubits). On by default "
+            "when DD is enabled; --no-dd-skip-reset-qubits or SBD_DD_SKIP_RESET_QUBITS=0 turns it off."
+        ),
+    )
+    parser.add_argument(
         "--gate-twirling",
         dest="gate_twirling",
         action="store_true",
@@ -193,6 +204,13 @@ def _load_config_file(path: Path | None) -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     with path.open("rb") as f:
         return tomllib.load(f)
+
+
+def _dd_skip_reset_qubits(args: argparse.Namespace, config: dict, env: dict) -> bool:
+    """SamplerV2 dynamical_decoupling.skip_reset_qubits when DD is on: True unless turned off
+    (--no-dd-skip-reset-qubits, config, SBD_DD_SKIP_RESET_QUBITS=0)."""
+    return bool(_pick_value(args.dd_skip_reset_qubits, config.get("dd_skip_reset_qubits"),
+                            env.get("dd_skip_reset_qubits"), True))
 
 
 def _pick_value(*values: Any) -> Any:
@@ -363,6 +381,7 @@ def _env_values() -> dict[str, Any]:
         "sqd_options_json": env_first_str("SBD_OPTIONS_JSON"),
         "dynamical_decoupling": env_bool("SBD_DYNAMICAL_DECOUPLING"),
         "dd_sequence": env_first_str("SBD_DD_SEQUENCE"),
+        "dd_skip_reset_qubits": env_bool("SBD_DD_SKIP_RESET_QUBITS"),
         "gate_twirling": env_bool("SBD_GATE_TWIRLING"),
         "measure_twirling": env_bool("SBD_MEASURE_TWIRLING"),
     }
@@ -809,7 +828,8 @@ def main() -> None:
 
     # Error mitigation: inject dynamical decoupling and/or Pauli twirling into the SamplerV2
     # options. These pass through prefect_qiskit's REST gate (extra="ignore") to the IBM Runtime
-    # server verbatim. Off by default so existing/legacy runs are byte-for-byte unchanged.
+    # server verbatim. Off by default so existing/legacy runs are byte-for-byte unchanged; with DD on,
+    # skip_reset_qubits is added unless turned off.
     dd_enabled = bool(_pick_value(args.dynamical_decoupling, config.get("dynamical_decoupling"),
                                   env.get("dynamical_decoupling"), False))
     gate_twirl = bool(_pick_value(args.gate_twirling, config.get("gate_twirling"),
@@ -818,6 +838,7 @@ def main() -> None:
                                   env.get("measure_twirling"), False))
     dd_sequence = _pick_value(args.dd_sequence, config.get("dd_sequence"),
                               env.get("dd_sequence"), "XY4")
+    dd_skip_reset = _dd_skip_reset_qubits(args, config, env)
     if dd_enabled or gate_twirl or meas_twirl:
         params = options_value.setdefault("params", {})
         sampler_options = params.setdefault("options", {})
@@ -826,6 +847,8 @@ def main() -> None:
                 "enable": True,
                 "sequence_type": str(dd_sequence),
             }
+            if dd_skip_reset:
+                sampler_options["dynamical_decoupling"]["skip_reset_qubits"] = True
         if gate_twirl or meas_twirl:
             sampler_options["twirling"] = {
                 "enable_gates": bool(gate_twirl),
