@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import time
 from dataclasses import dataclass
@@ -68,6 +69,18 @@ class SBDResult:
 
     betadets: np.ndarray | None = None
     """The beta CI determinant list. Equals alphadets for RHF/closed-shell; distinct for UHF."""
+
+    gdb_dim: int | None = None
+    """Number of determinants the general-determinant-basis solver diagonalized (basis="gdb")."""
+
+    spin_square: float | None = None
+    """<S^2> the general-determinant-basis solver computed from its RDMs (basis="gdb", do_rdm != 0)."""
+
+    gdb_wf_path: str | None = None
+    """The solved vector (sbd::SaveWavefunction file) of the general-determinant-basis solver."""
+
+    gdb_carry_path: str | None = None
+    """The carried-determinant file the walker made from gdb_wf_path (sbd.gdb_basis.make_carry)."""
 
     @property
     def sci_state(self):
@@ -162,6 +175,24 @@ def _write_uhf_fcidump(
 
 
 def _build_solver_args(solver: "SBDSolverJob") -> list[str]:
+    if getattr(solver, "basis", "tpb") == "gdb":
+        # native/main_gdb.cc: one process, determinants from dets.bin, carryover chosen in Python.
+        args = [
+            "--method", "0",
+            "--block", str(solver.block),
+            "--iteration", str(solver.iteration),
+            "--tolerance", str(solver.tolerance),
+            "--rdm", str(solver.do_rdm),
+            "--bit_length", "64",
+            "--carryover_type", "0",
+            "--init", "0",
+            "--detfile", "dets.bin",
+            "--fcidump", "fcidump.txt",
+            "--savename", "wf",
+        ]
+        if solver.user_args:
+            args.extend(list(solver.user_args))
+        return args
     args = [
         "--task_comm_size",
         str(solver.task_comm_size),
@@ -214,6 +245,8 @@ def _executable_key(solver: "SBDSolverJob") -> str:
         key += "_gpu"
     if solver.method == "uhf":
         key += "_uhf"
+    if getattr(solver, "basis", "tpb") == "gdb":
+        key += "_gdb"
     return key
 
 
@@ -229,8 +262,21 @@ def _prep_files(
     one_body_tensor_b: np.ndarray | None = None,
     two_body_tensor_ab: np.ndarray | None = None,
     two_body_tensor_bb: np.ndarray | None = None,
+    dets: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
     logger = get_run_logger()
+
+    if dets is not None:
+        # General determinant basis (closed shell): the RHF FCIDUMP and the (alpha, beta) list.
+        from .gdb_basis import write_dets
+
+        if method != "rhf":
+            raise ValueError("the general-determinant-basis solver supports method='rhf' only")
+        fcidump.from_integrals(str(work_dir / "fcidump.txt"), one_body_tensor, two_body_tensor,
+                               norb, nelec)
+        n = write_dets(work_dir / "dets.bin", dets[0], dets[1])
+        logger.debug("Wrote dets.bin (%d determinants).", n)
+        return
 
     if method == "uhf":
         if (
@@ -310,6 +356,20 @@ def _read_rdm_file(path: Path, norb: int, rank: int) -> np.ndarray | None:
         )
     shape = (norb,) * rank
     return flat.reshape(shape)
+
+
+def _read_files_gdb(*, work_dir: Path, norb: int, do_rdm: int = 0) -> SBDResult:
+    """Outputs of native/main_gdb.cc: those of the RHF TPB build plus the dimension, <S^2> and the
+    path of the solved vector."""
+    result = _read_files(work_dir=work_dir, norb=norb, method="rhf", do_rdm=do_rdm)
+    s2_path = work_dir / "spin_square.txt"
+    wf = work_dir / "wf000000.bin"
+    return dataclasses.replace(
+        result,
+        gdb_dim=int(np.loadtxt(work_dir / "gdb_dim.txt")),
+        spin_square=float(np.loadtxt(s2_path)) if s2_path.is_file() else None,
+        gdb_wf_path=str(wf) if wf.is_file() else None,
+    )
 
 
 def _read_files(
@@ -501,6 +561,15 @@ class SBDSolverJob(Block):
             "spin-resolved FCIDUMP."
         ),
     )
+    basis: Literal["tpb", "gdb"] = Field(
+        default="tpb",
+        title="Basis",
+        description=(
+            "'tpb' (default): the subspace is the alpha-string x beta-string product (sbd::tpb). "
+            "'gdb': an explicit determinant list (sbd::gdb, native/main_gdb.cc; RHF only), given "
+            "to run() as dets=(alpha, beta)."
+        ),
+    )
 
     async def run(
         self,
@@ -512,13 +581,19 @@ class SBDSolverJob(Block):
         one_body_tensor_b: np.ndarray | None = None,
         two_body_tensor_ab: np.ndarray | None = None,
         two_body_tensor_bb: np.ndarray | None = None,
+        dets: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> SBDResult:
         """Run SBD solver job and return parsed outputs.
 
         For ``method == "uhf"`` the beta / mixed / beta-beta integral blocks must be supplied via
         ``one_body_tensor_b`` / ``two_body_tensor_ab`` / ``two_body_tensor_bb`` and ``ci_strings``
         holds genuinely distinct alpha and beta determinant lists.
+
+        ``basis == "gdb"`` diagonalizes the determinants ``dets`` = (alpha, beta) instead;
+        ``ci_strings`` is then only used for the log line.
         """
+        if (self.basis == "gdb") != (dets is not None):
+            raise ValueError(f"basis={self.basis!r} needs dets=(alpha, beta) exactly when 'gdb'")
         return await _run_sbd_inner(
             solver=self,
             ci_strings=ci_strings,
@@ -529,6 +604,7 @@ class SBDSolverJob(Block):
             one_body_tensor_b=one_body_tensor_b,
             two_body_tensor_ab=two_body_tensor_ab,
             two_body_tensor_bb=two_body_tensor_bb,
+            dets=dets,
         )
 
 
@@ -560,6 +636,7 @@ async def _run_sbd_inner(
     one_body_tensor_b: np.ndarray | None = None,
     two_body_tensor_ab: np.ndarray | None = None,
     two_body_tensor_bb: np.ndarray | None = None,
+    dets: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> SBDResult:
     base_work_dir = Path(solver.root_dir).expanduser().resolve()
     job_work_dir = _make_job_work_dir(base_work_dir)
@@ -575,6 +652,9 @@ async def _run_sbd_inner(
     n_b = len(ci_strings[1])
     n_ranks = max(1, solver.adet_comm_size * solver.bdet_comm_size)
     dets_per_rank_proxy = (n_a / max(1, solver.adet_comm_size)) * (n_b / max(1, solver.bdet_comm_size))
+    if dets is not None:
+        n_ranks = 1
+        dets_per_rank_proxy = float(len(dets[0]))
 
     t_prep0 = time.perf_counter()
     _prep_files(
@@ -588,6 +668,7 @@ async def _run_sbd_inner(
         one_body_tensor_b=one_body_tensor_b,
         two_body_tensor_ab=two_body_tensor_ab,
         two_body_tensor_bb=two_body_tensor_bb,
+        dets=dets,
     )
     t_prep = time.perf_counter() - t_prep0
 
@@ -624,4 +705,6 @@ async def _run_sbd_inner(
     if result.exit_status != 0:
         raise RuntimeError(f"SBDSolverJob failed: exit_status={result.exit_status}")
 
+    if getattr(solver, "basis", "tpb") == "gdb":
+        return _read_files_gdb(work_dir=job_work_dir, norb=norb, do_rdm=solver.do_rdm)
     return _read_files(work_dir=job_work_dir, norb=norb, method=solver.method, do_rdm=solver.do_rdm)

@@ -57,6 +57,7 @@ def _apply_cc_refresh_and_reseed(elec_props, state, logger, trial_index):
     state.best_index = None
     state.energies[:] = 0.0
     state.carryover = np.full((0, refreshed.num_orbitals), False, dtype=bool)
+    state.gdb_carry = None
     logger.info("Trial %d: DE population reset (best_index=None, carryover cleared) for re-seed.", trial_index)
 
     return refreshed, state
@@ -176,6 +177,9 @@ class OptimizerState(BaseModel):
         default=None,
         ge=0,
     )
+    gdb_carry: str | None = None
+    """General determinant basis (SBD_BASIS=gdb): file of the determinants carried from the best
+    trial so far (sbd.gdb_basis.make_carry); None before the first solve."""
 
     def best_energy(self) -> float | None:
         if self.best_index is None:
@@ -188,6 +192,7 @@ class OptimizerState(BaseModel):
             populations=self.populations.copy(),
             carryover=self.carryover.copy(),
             best_index=self.best_index,
+            gdb_carry=self.gdb_carry,
         )
 
     @classmethod
@@ -965,6 +970,7 @@ def differential_evolution_trial(
             hci_boost=parameters.hci_boost,
             hci_boost_max=parameters.hci_boost_max,
             hci_boost_ncore=parameters.hci_boost_ncore,
+            gdb_carry=state.gdb_carry,
         )
         futs.append(prefect_fut)
 
@@ -986,12 +992,18 @@ def differential_evolution_trial(
     )
     logger.debug(f"Updated sqd-telemetry artifact {str(artifact_id)}")
 
+    trial_gdb = [getattr(r, "gdb_carry_path", None) for r in result_sbd_results]
     new_state = selection(
         trial_populations=trial_populations,
         trial_energies=result_energies,
         trial_carryovers=result_carryovers,
         current_state=state,
+        trial_gdb_carries=trial_gdb if any(trial_gdb) else None,
     )
+    # carried-determinant files nobody will read again (general determinant basis)
+    for path in set(trial_gdb + [state.gdb_carry]):
+        if path and path != new_state.gdb_carry and os.path.exists(path):
+            os.remove(path)
 
     # Best-energy walker's SBDResult (RDMs) for orbital optimization between trials.
     best_index = (
@@ -1054,6 +1066,7 @@ def selection(
     trial_energies: NpStrict1DArrayF64,
     trial_carryovers: list[NpStrict2DArrayBool],
     current_state: OptimizerState,
+    trial_gdb_carries: list[str | None] | None = None,
 ) -> OptimizerState:
     logger = get_run_logger()
 
@@ -1083,6 +1096,8 @@ def selection(
         logger.info(f"walker {best_index}: Update the best energy and carryover")
         new_state.best_index = best_index
         new_state.carryover = trial_carryovers[best_index]
+        if trial_gdb_carries is not None:
+            new_state.gdb_carry = trial_gdb_carries[best_index]
     for walker_idx in range(len(trial_energies)):
         if np.isnan(trial_energies[walker_idx]):
             continue

@@ -66,6 +66,11 @@ def _parse_args() -> argparse.Namespace:
         "--sbd-executable-uhf",
         help="Path to the UHF (open-shell) diag_uhf binary. Required when --method uhf.",
     )
+    parser.add_argument(
+        "--sbd-executable-gdb",
+        help="Path to the general-determinant-basis binary (native/main_gdb.cc). Required when "
+             "--basis gdb.",
+    )
 
     parser.add_argument("--launcher")
     parser.add_argument("--walltime")
@@ -129,6 +134,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--solver-timeout-seconds", type=float)
     parser.add_argument("--solver-mode", choices=["cpu", "gpu", "fugaku"])
     parser.add_argument("--method", choices=["rhf", "uhf"])
+    parser.add_argument(
+        "--basis",
+        choices=["tpb", "gdb"],
+        help="Solver basis: tpb (alpha x beta string product, default) or gdb (determinant list, "
+             "RHF only; set SBD_BASIS=gdb for the flow too).",
+    )
     parser.add_argument("--shots", type=int)
     parser.add_argument(
         "--n-shot-batches",
@@ -320,6 +331,7 @@ def _env_values() -> dict[str, Any]:
         "work_dir": env_first_str("SBD_WORK_DIR"),
         "sbd_executable": env_first_str("SBD_EXECUTABLE"),
         "sbd_executable_uhf": env_first_str("SBD_EXECUTABLE_UHF"),
+        "sbd_executable_gdb": env_first_str("SBD_EXECUTABLE_GDB"),
         "launcher": env_first_str("SBD_LAUNCHER", "MIYABI_LAUNCHER", "FUGAKU_LAUNCHER"),
         "walltime": env_first_str("SBD_WALLTIME", "MIYABI_WALLTIME", "FUGAKU_WALLTIME"),
         "mem": env_first_str("SBD_MEM", "MIYABI_MEM", "FUGAKU_MEM"),
@@ -357,6 +369,7 @@ def _env_values() -> dict[str, Any]:
         "solver_timeout_seconds": env_float("SBD_SOLVER_TIMEOUT_SECONDS"),
         "solver_mode": env_first_str("SBD_SOLVER_MODE"),
         "method": env_first_str("SBD_METHOD"),
+        "basis": env_first_str("SBD_BASIS"),
         "shots": env_int("SBD_SHOTS"),
         "n_shot_batches": env_int("SBD_N_SHOT_BATCHES"),
         "saved_samples": env_first_str("SBD_SAVED_SAMPLES"),
@@ -481,6 +494,11 @@ def main() -> None:
         config.get("sbd_executable_uhf"),
         env.get("sbd_executable_uhf"),
     )
+    sbd_executable_gdb = _pick_value(
+        args.sbd_executable_gdb,
+        config.get("sbd_executable_gdb"),
+        env.get("sbd_executable_gdb"),
+    )
 
     if is_miyabi:
         launcher_default = "mpiexec.hydra"
@@ -588,6 +606,11 @@ def main() -> None:
     method = str(
         _pick_value(args.method, config.get("method"), env.get("method"), "rhf")
     ).strip()
+    basis = str(
+        _pick_value(args.basis, config.get("basis"), env.get("basis"), "tpb")
+    ).strip().lower()
+    if basis not in ("tpb", "gdb"):
+        raise RuntimeError(f"basis must be tpb or gdb (got {basis!r})")
     resource_class = "gpu" if solver_mode == "gpu" else "cpu"
     # CLI > config > env, matching every other option in this function. Previously this
     # read config only, so no launcher could set it.
@@ -689,7 +712,17 @@ def main() -> None:
     backend_suffix = "_gpu" if solver_mode == "gpu" else ""
     rhf_key = f"sbd_diag{backend_suffix}"
     uhf_key = f"sbd_diag{backend_suffix}_uhf"
+    gdb_key = f"sbd_diag{backend_suffix}_gdb"
     active_key = uhf_key if method == "uhf" else rhf_key
+    if basis == "gdb":
+        if method != "rhf":
+            raise RuntimeError("basis='gdb' supports method='rhf' only")
+        if not sbd_executable_gdb:
+            raise RuntimeError(
+                "basis='gdb' requires the general-determinant-basis binary: set "
+                "'sbd_executable_gdb' in --config, --sbd-executable-gdb, or SBD_EXECUTABLE_GDB."
+            )
+        active_key = gdb_key
 
     if method == "uhf" and not sbd_executable_uhf:
         raise RuntimeError(
@@ -727,6 +760,8 @@ def main() -> None:
     executable_map = {rhf_key: executable_path}
     if sbd_executable_uhf:
         executable_map[uhf_key] = str(Path(str(sbd_executable_uhf)).expanduser().resolve())
+    if sbd_executable_gdb:
+        executable_map[gdb_key] = str(Path(str(sbd_executable_gdb)).expanduser().resolve())
 
     if is_local:
         HPCProfileBlock(
@@ -799,6 +834,7 @@ def main() -> None:
         timeout_seconds=solver_timeout_seconds,
         solver_mode=solver_mode,
         method=method,
+        basis=basis,
         user_args=user_args,
     ).save(solver_block_name, overwrite=True)
 
@@ -872,6 +908,9 @@ def main() -> None:
     print(f"  SBD executable: {Path(str(sbd_executable)).expanduser().resolve()}")
     if sbd_executable_uhf:
         print(f"  SBD UHF executable: {Path(str(sbd_executable_uhf)).expanduser().resolve()}")
+    print(f"  Basis: {basis}")
+    if sbd_executable_gdb:
+        print(f"  SBD GDB executable: {Path(str(sbd_executable_gdb)).expanduser().resolve()}")
     print(f"  Script filename: {script_filename}")
     print(f"  Metrics artifact key: {metrics_artifact_key}")
     mitigation = options_value.get("params", {}).get("options", {})

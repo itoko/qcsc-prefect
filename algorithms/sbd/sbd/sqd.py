@@ -34,6 +34,7 @@ from .solver_job import SBDResult, SBDSolverJob
 from .staircase_probe import dump_recovery_step, fock_inject, freeze_subspace, modify_subspace
 from .staircase_probe import walker_seed as staircase_walker_seed
 from . import staircase_probe as _probe
+from . import gdb_basis
 from .prefect_qiskit_patch import apply_twirling_patch
 from .transpile_custom import (
     find_optimal_layout,
@@ -313,9 +314,22 @@ def walker_sqd(
     hci_boost_ncore: int = 200,
     recomb_boost: bool = False,
     recomb_max_parents: int = 250,
+    gdb_carry: str | None = None,
 ) -> tuple[tuple[float, NpStrict2DArrayBool, "SBDResult | None"], dict[str, Any]]:
     logger = get_run_logger()
     davidson_solver = SBDSolverJob.load(solver_block_name)
+
+    # General determinant basis (SBD_BASIS=gdb, closed shell only; sbd/gdb_basis.py): the subspace
+    # is a determinant list, and the determinants carried to the next solve live in a file
+    # (gdb_carry: the previous trial's best one, or None for the first solve).
+    _gdb_cfg = None
+    if gdb_basis.gdb_enabled():
+        if elec_props.unrestricted:
+            raise ValueError("SBD_BASIS=gdb supports the closed-shell (RHF) path only")
+        if getattr(davidson_solver, "basis", "tpb") != "gdb":
+            raise ValueError("SBD_BASIS=gdb needs a solver block with basis='gdb'")
+        _gdb_cfg = gdb_basis.gdb_config()
+    _gdb_files: list[str] = []      # carried-determinant files this walker wrote
 
     # Opt-in same-spin recombination candidate booster (see _recombine_same_spin_candidates).
     # Env-var override lets existing env-var-driven launcher scripts opt in without new CLI/flow
@@ -626,6 +640,8 @@ def walker_sqd(
                         carryover = _co.astype(bool)
                 if "rng_state" in _ck.files:
                     _resume_rng = json.loads(str(_ck["rng_state"]))
+                if "next_gdb_carry" in _ck.files and str(_ck["next_gdb_carry"]):
+                    gdb_carry = str(_ck["next_gdb_carry"])
                 logger.info(
                     "[ckpt] RESUME from %s: completed %d step(s), best_energy so far=%.6f (%s)",
                     _ckpt_path, _resume_step, float(_ck["best_energy"]),
@@ -889,6 +905,20 @@ def walker_sqd(
                         logger.exception("[origin] carryover lookup failed (continuing).")
                 this_net_dim = int(len(ci_a) * len(ci_b))
                 this_save_kwargs = dict(alphadets=ci_a, betadets=ci_b)
+            elif _gdb_cfg is not None:
+                sbd_result, this_carryover, this_net_dim = _gdb_solve(
+                    _gdb_cfg, davidson_solver, gdb_carry, _gdb_files,
+                    bitstrings_post=bitstrings_post, probs_post=probs_post, carryover=carryover,
+                    sqd_dim=sqd_dim, norb=norb, num_elec=num_elec_a, elec_props=elec_props,
+                    rng=walker_rng, seed_cisd=seed_cisd, seed_budget_frac=seed_budget_frac,
+                    recomb_boost=recomb_boost, recomb_max_parents=recomb_max_parents,
+                    trial_index=trial_index, walker_index=walker_index,
+                    recovery_step=recovery_step, n_recovery_steps=n_recovery_steps,
+                    batch=batch, logger=logger,
+                )
+                # the subspace is not a string product: no alphadets, so the in-process
+                # re-diagonalizations (OO_RESOLVE / OO_CHECK) skip
+                this_save_kwargs = {}
             else:
                 ci_strings = subsample_close_shell(
                     bitstring_matrix=bitstrings_post,
@@ -1071,6 +1101,9 @@ def walker_sqd(
             except Exception as _s2_exc:
                 logger.warning("[diag] recovery %d/%d <S^2> skipped (%s)",
                                recovery_step + 1, n_recovery_steps, _s2_exc)
+        if step_sbd_result is not None and step_sbd_result.spin_square is not None:
+            logger.info("[diag] recovery %d/%d <S^2> = %.6f (general determinant basis)",
+                        recovery_step + 1, n_recovery_steps, step_sbd_result.spin_square)
 
         logger.info(
             "Recovery step %d/%d: best energy = %.6f over %d batch(es) (net subspace dim = %d)",
@@ -1188,6 +1221,9 @@ def walker_sqd(
                         next_carryover=np.asarray(
                             step_carryover if step_carryover is not None else carryover, dtype=bool),
                         rng_state=np.array(json.dumps(walker_rng.bit_generator.state)),
+                        next_gdb_carry=np.array(
+                            (step_sbd_result.gdb_carry_path or "") if _gdb_cfg is not None
+                            and step_sbd_result is not None else ""),
                     )
                 os.replace(_tmp, _ckpt_path)
                 logger.info("[ckpt] wrote %s (next_step=%d, best=%.6f)",
@@ -1202,6 +1238,15 @@ def walker_sqd(
         # this stacked/flat shape, matching what _stack_spin_carryover / the RHF branch produced.
         if step_carryover is not None:
             carryover = step_carryover
+        if _gdb_cfg is not None and step_sbd_result is not None:
+            gdb_carry = step_sbd_result.gdb_carry_path
+            _keep = {gdb_carry, getattr(best_sbd_result, "gdb_carry_path", None)}
+            for _f in [f for f in _gdb_files if f not in _keep]:
+                try:
+                    os.remove(_f)
+                except FileNotFoundError:
+                    pass
+                _gdb_files.remove(_f)
 
         # Persist checkpoint AFTER updating avg_occ so a resume re-enters at the NEXT step with the
         # occupancies this step produced. Atomic (tmp + replace) so a kill mid-write can't corrupt
@@ -1224,6 +1269,9 @@ def walker_sqd(
                         next_carryover=np.asarray(
                             step_carryover if step_carryover is not None else carryover, dtype=bool),
                         rng_state=np.array(json.dumps(walker_rng.bit_generator.state)),
+                        next_gdb_carry=np.array(
+                            (step_sbd_result.gdb_carry_path or "") if _gdb_cfg is not None
+                            and step_sbd_result is not None else ""),
                     )
                 os.replace(_tmp, _ckpt_path)
                 logger.info("[ckpt] wrote %s (next_step=%d, best=%.6f)",
@@ -1232,6 +1280,14 @@ def walker_sqd(
                 logger.info("[ckpt] checkpoint save failed (non-fatal): %s", _sexc)
 
     logger.debug("Completed configuration recovery loop.")
+    if _gdb_cfg is not None:
+        # only the best step's carried determinants leave this walker
+        _best_file = getattr(best_sbd_result, "gdb_carry_path", None)
+        for _f in [f for f in _gdb_files if f != _best_file]:
+            try:
+                os.remove(_f)
+            except FileNotFoundError:
+                pass
 
     # Comprehensive end-of-walker summary: distinct-string counts, sqd_dim mapping, per-spin
     # probability frequencies, a top-20 table, and a saved top-20 plot. Best-effort; never fails.
@@ -1267,6 +1323,97 @@ def walker_sqd(
     )
 
     return ((best_energy, best_carryover, best_sbd_result), telemetry)
+
+
+def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, probs_post, carryover,
+               sqd_dim, norb, num_elec, elec_props, rng, seed_cisd, seed_budget_frac, recomb_boost,
+               recomb_max_parents, trial_index, walker_index, recovery_step, n_recovery_steps,
+               batch, logger):
+    """One closed-shell solve in the general determinant basis (SBD_BASIS=gdb; sbd/gdb_basis.py).
+
+    Builds the determinant list from the carried determinants (``carry_path``, None for the first
+    solve) and this step's recovered shots, diagonalizes it, writes the carried determinants for the
+    next solve (recorded in ``files``) and removes the solver's determinant / vector files.
+    Returns (SBDResult with gdb_carry_path, carryover rows = strings by weight, dimension)."""
+    import math
+
+    t0 = perf_counter()
+    carry = gdb_basis.load_carry(carry_path) if carry_path else None
+    h1 = np.asarray(elec_props.one_body_tensor)
+    eri = np.asarray(elec_props.two_body_tensor)
+    step = recovery_step + 1
+    if cfg.cr == "trim" and carry is None:
+        # first solve: the product of the string list the TPB path draws
+        ci = subsample_close_shell(
+            bitstring_matrix=bitstrings_post, probabilities=probs_post, carryover=carryover,
+            subspace_dim=sqd_dim, norb=norb, num_elec_a=num_elec, rng=rng, seed_cisd=seed_cisd,
+            seed_budget_frac=seed_budget_frac, recomb_boost=recomb_boost,
+            recomb_max_parents=recomb_max_parents,
+        )
+        ci = np.asarray(ci, dtype=np.int64)
+        da, db = np.repeat(ci, ci.size), np.tile(ci, ci.size)
+        detail = f"product of {ci.size} strings"
+    elif cfg.cr == "trim":
+        kept_strings = np.unique(np.concatenate([carry.a, carry.b]))
+        n_new = cfg.new_strings if cfg.new_strings >= 0 else max(math.isqrt(int(sqd_dim)) - 1 - kept_strings.size, 0)
+        new, p_new, lam = gdb_basis.new_cr_strings(
+            bitstrings_post, probs_post, norb, num_elec, kept_strings, n_new, rng,
+            ref_strings=carry.strings, ref_weights=carry.weights)
+        fock = None
+        if cfg.fock == "det":
+            fock = (h1, eri, norb, int(cfg.fmax * (int(sqd_dim) - carry.a.size)))
+        da, db, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, p_new, lam, fock=fock)
+        fi = info["fock_info"] or {}
+        detail = (f"kept {info['kept']}, fock {info['fock']} (parents {fi.get('n_parents', 0)}, "
+                  f"candidates {fi.get('n_candidates', 0)}, absent {fi.get('n_absent', 0)}, "
+                  f"score {fi.get('smin', 0.0):.3e}..{fi.get('smax', 0.0):.3e}), pairs {info['pairs']}; "
+                  f"strings {info['n_strings']} (new CR {info['n_new']} of {n_new}, lambda {lam:.3e})")
+    else:
+        fock = (h1, eri, cfg.fmax) if cfg.fock == "det" else None
+        da, db, info = gdb_basis.pair_basis(bitstrings_post, norb, num_elec, carry, dmax=cfg.dmax,
+                                            fock=fock, rng=rng)
+        fi = info["fock_info"] or {}
+        detail = (f"sample {info['sample']}, carried {info['carried']}, fock {info['fock']} "
+                  f"(parents {fi.get('n_parents', 0)}, absent {fi.get('n_absent', 0)}), "
+                  f"dropped {info['dropped']}")
+    t_basis = perf_counter() - t0
+    strings = np.unique(np.concatenate([da, db]))
+    logger.info("[gdb] trial %d step %d batch %d: %s basis, %d determinants, %d strings (%s; %.1f s)",
+                trial_index, step, batch + 1, cfg.cr, da.size, strings.size, detail, t_basis)
+
+    sbd_result = asyncio.run(
+        davidson_solver.run(
+            ci_strings=(strings, strings),
+            one_body_tensor=elec_props.one_body_tensor,
+            two_body_tensor=elec_props.two_body_tensor,
+            norb=norb,
+            nelec=elec_props.num_electrons,
+            dets=(da, db),
+        )
+    )
+    del da, db
+    t1 = perf_counter()
+    root = cfg.state_dir or os.path.join(str(davidson_solver.root_dir), "gdb_carry")
+    os.makedirs(root, exist_ok=True)
+    out = os.path.join(root, f"gdb_carry_t{trial_index:03d}_w{walker_index}_r{step:03d}_b{batch}.npz")
+    cinfo = gdb_basis.make_carry(sbd_result.gdb_wf_path, norb, cfg.rho, out,
+                                 closure="2x2" if cfg.cr == "pair" else "swap")
+    files.append(out)
+    job_dir = os.path.dirname(sbd_result.gdb_wf_path)
+    for name in ("dets.bin", os.path.basename(sbd_result.gdb_wf_path)):
+        try:
+            os.remove(os.path.join(job_dir, name))
+        except FileNotFoundError:
+            pass
+    logger.info("[gdb] trial %d step %d batch %d: solved %d determinants, carried %d (weight %.6f), "
+                "%d strings in the solution, <S^2> %s (%.1f s)",
+                trial_index, step, batch + 1, cinfo["dim"], cinfo["kept"], cinfo["kept_weight"],
+                cinfo["n_strings"],
+                "n/a" if sbd_result.spin_square is None else f"{sbd_result.spin_square:.6f}",
+                perf_counter() - t1)
+    rows = gdb_basis.bool_rows(cinfo["top_strings"][: math.isqrt(int(sqd_dim))], norb)
+    sbd_result = dataclasses.replace(sbd_result, gdb_carry_path=out, gdb_wf_path=None)
+    return sbd_result, rows, int(cinfo["dim"])
 
 
 def _stack_spin_carryover(

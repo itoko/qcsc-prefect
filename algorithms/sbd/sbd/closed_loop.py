@@ -174,6 +174,7 @@ def state_to_raw(
         st_populations=np.asarray(state.populations, dtype=np.float64),
         st_carryover=np.asarray(state.carryover, dtype=bool),
         st_best_index=np.int64(-1 if state.best_index is None else state.best_index),
+        st_gdb_carry=np.asarray(getattr(state, "gdb_carry", None) or ""),
         rot_c_a=np.asarray(rotation.c_a),
         rot_c_b=np.asarray(rotation.c_b),
         loop_do_orbital_opt=np.bool_(do_orbital_opt),
@@ -274,6 +275,8 @@ def load_state(path: str, state_cls, *, norb: int | None = None, unrestricted: b
         energies=d["st_energies"], populations=d["st_populations"],
         carryover=d["st_carryover"].astype(bool), best_index=None if bi < 0 else bi,
     )
+    if "st_gdb_carry" in d and str(d["st_gdb_carry"]):
+        state.gdb_carry = str(d["st_gdb_carry"])
     rotation = CumulativeRotation(elec_props.num_orbitals)
     rotation.c_a, rotation.c_b = d["rot_c_a"], d["rot_c_b"]
     loop = {
