@@ -8,19 +8,22 @@ vector with sbd::SaveWavefunction.
 Two ways to build the next subspace from the previous solution (``SBD_BASIS=gdb``, ``GDB_CR``):
 
 * ``trim``: the first solve is the alpha x beta product of the string list the TPB path would draw.
-  Later solves keep the top ``GDB_RHO * D`` determinants of the previous solution by |c|^2 (closed
-  under alpha <-> beta exchange), optionally add determinant-level Fock singles (``GDB_FOCK=det``),
-  and fill the rest of the budget D with string pairs (s, t) in the order of w(s) * w(t), w = the
-  string weight of the previous solution plus lambda * p for the recovered strings (p their
-  sampled probability), with isqrt(D) new configuration-recovery strings drawn each solve.
+  Later solves use at most ``GDB_SMAX`` distinct strings: isqrt(D) new configuration-recovery
+  strings (a separate quota) plus the strings of highest predicted weight (previous string weight
+  + squared first-order amplitudes of the Fock candidates). Within them: the top ``GDB_RHO * D``
+  determinants of the previous solution by |c|^2 (closed under alpha <-> beta exchange), the
+  determinant-level Fock singles (``GDB_FOCK=det``), and string pairs (s, t) in the order of
+  w'(s) * w'(t), w' = predicted weight + lambda * p for the recovered strings (p their sampled
+  probability), up to the budget D.
 * ``pair``: the 2 x 2 products {a, b} x {a, b} of every recovered shot (a, b), plus the carried
   determinants (same closure) and HF; the dimension is whatever this gives.
 
 Determinant-level Fock singles: parents are carried determinants D = (a, b) in |c|^2 order,
-candidates their single excitations (a', b) and (a, b'), score |c_D F_ai(D)| with
+candidates their single excitations (a', b) and (a, b'), ranked by the first-order amplitude
+|c_D F_ai(D)| / max(|F_aa(D) - F_ii(D)|, PT_GAP_MIN) with
 F^alpha_pq = h_pq + sum_{j in occ_a} [(pq|jj) - (pj|jq)] + sum_{j in occ_b} (pq|jj) (and alpha <->
-beta), which is |<D'|H|D>| c_D. Candidates not in the subspace are added in score order up to the
-cap, closed under alpha <-> beta exchange.
+beta), F_ai(D) = <D'|H|D> up to sign. Candidates not in the subspace are added in that order up to
+the cap, closed under alpha <-> beta exchange.
 """
 
 from __future__ import annotations
@@ -48,6 +51,7 @@ class GdbConfig:
     fmax: float          # Fock cap: fmax * (new slots)
     dmax: int            # pair: dimension cap (0 = none)
     new_strings: int     # trim: new CR strings per solve (-1 = isqrt(D), the TPB string budget)
+    smax: int            # trim: at most this many distinct strings (0 = no limit)
     state_dir: str       # where the carried-determinant files go ("" = next to the solver dirs)
 
 
@@ -71,6 +75,7 @@ def gdb_config() -> GdbConfig:
     return GdbConfig(cr=cr, rho=rho, fock=fock, fmax=fmax,
                      dmax=int(float(os.environ.get("GDB_DMAX", "").strip() or 0)),
                      new_strings=new_strings,
+                     smax=int(float(os.environ.get("GDB_SMAX", "").strip() or 0)),
                      state_dir=os.environ.get("GDB_STATE_DIR", "").strip())
 
 
@@ -279,13 +284,45 @@ def select_kept(a, b, c2, n_keep: int, closure: str = "swap"):
     return ka[order], kb[order], kc[order]
 
 
+def origin_weights(a, b, c2, strings, weights, origin) -> dict:
+    """Weight of the solved vector by origin. ``origin`` = dict(a, b, codes) of the subspace (codes
+    index DET_ORIGINS) and optionally strings = (strings, codes in STRING_ORIGINS, predicted
+    weight). Returns {"det": {name: sum |c|^2}, "string": {name: (n, predicted, actual,
+    spearman(predicted, actual))}}."""
+    oa, ob = np.asarray(origin["a"], dtype=np.int64), np.asarray(origin["b"], dtype=np.int64)
+    u = np.unique(np.concatenate([oa, ob, a, b]))
+    ok = _keys(oa, ob, u)
+    order = np.argsort(ok, kind="stable")
+    ok, oc = ok[order], np.asarray(origin["codes"])[order]
+    wk = _keys(a, b, u)
+    pos = np.minimum(np.searchsorted(ok, wk), ok.size - 1)
+    code = np.where(ok[pos] == wk, oc[pos], -1)
+    out = {"det": {name: float(c2[code == k].sum()) for k, name in enumerate(DET_ORIGINS)
+                   if np.any(np.asarray(origin["codes"]) == k)}}
+    if origin.get("strings") is not None:
+        from scipy.stats import spearmanr
+
+        su, sc, sp = origin["strings"]
+        actual = _lookup(strings, weights, su)
+        out["string"] = {}
+        for k, name in enumerate(STRING_ORIGINS):
+            m = sc == k
+            if not m.any():
+                continue
+            rho = float(spearmanr(sp[m], actual[m])[0]) if m.sum() > 2 else float("nan")
+            out["string"][name] = (int(m.sum()), float(sp[m].sum()), float(actual[m].sum()), rho)
+    return out
+
+
 def make_carry(wf_path, norb: int, rho: float, out_path, *, closure: str = "swap",
-               bit_length: int = 64) -> dict:
-    """Read the solved vector, write the carried determinants + string weights to ``out_path``."""
+               bit_length: int = 64, origin: dict | None = None) -> dict:
+    """Read the solved vector, write the carried determinants + string weights to ``out_path``.
+    ``origin``: see origin_weights (its result is returned under "origin")."""
     a, b, c = read_wf(wf_path, norb, bit_length)
     c2 = c * c
     dim = len(c2)
     strings, weights = string_weights(a, b, c2)
+    origin_stats = origin_weights(a, b, c2, strings, weights, origin) if origin is not None else None
     ka, kb, kc = select_kept(a, b, c2, int(rho * dim), closure=closure)
     tmp = str(out_path) + ".tmp"
     with open(tmp, "wb") as fh:
@@ -293,7 +330,7 @@ def make_carry(wf_path, norb: int, rho: float, out_path, *, closure: str = "swap
                  dim=np.int64(dim))
     os.replace(tmp, out_path)
     return dict(dim=dim, kept=len(ka), kept_weight=float(kc.sum()) / max(float(c2.sum()), 1e-300),
-                nonzero=int((c2 > 0).sum()), n_strings=int(len(strings)),
+                nonzero=int((c2 > 0).sum()), n_strings=int(len(strings)), origin=origin_stats,
                 top_strings=strings[np.argsort(-weights, kind="stable")])
 
 
@@ -317,8 +354,14 @@ def _fock_tensors(h1, eri):
     return np.ascontiguousarray(jt), np.ascontiguousarray(jt - kt)
 
 
+# Denominator floor of the first-order amplitude (Hartree): keeps near-degenerate orbital pairs
+# from producing unbounded estimates.
+PT_GAP_MIN = 0.05
+
+
 def _singles(pa, pb, pc, h1, jt, jmk, norb, batch: int = 4096):
-    """Single excitations of the parents and their scores |c| |F_ai(D)| (no dedup)."""
+    """Single excitations of the parents and their first-order amplitudes
+    |c_D F_ai(D)| / max(|F_aa(D) - F_ii(D)|, PT_GAP_MIN) (no dedup)."""
     out = []
     for s0 in range(0, len(pa), batch):
         ba, bb = pa[s0:s0 + batch], pb[s0:s0 + batch]
@@ -330,7 +373,9 @@ def _singles(pa, pb, pc, h1, jt, jmk, norb, batch: int = 4096):
             occ = same.astype(bool)
             mask = (~occ)[:, :, None] & occ[:, None, :]       # [parent, a (virtual), i (occupied)]
             par, av, io = np.nonzero(mask)
-            score = amp[par] * np.abs(f[par, av, io])
+            diag = np.diagonal(f, axis1=1, axis2=2)
+            gap = np.maximum(np.abs(diag[par, av] - diag[par, io]), PT_GAP_MIN)
+            score = amp[par] * np.abs(f[par, av, io]) / gap
             child = s_same[par] - (np.int64(1) << io.astype(np.int64)) + (np.int64(1) << av.astype(np.int64))
             keep = score > 0
             if flip:
@@ -342,45 +387,49 @@ def _singles(pa, pb, pc, h1, jt, jmk, norb, batch: int = 4096):
     return tuple(np.concatenate([o[k] for o in out]) for k in range(3))
 
 
-def det_fock_inject(parent_a, parent_b, parent_c2, present_a, present_b, cap: int, h1, eri,
+def _member(sorted_u, x):
+    """x in sorted_u (elementwise)."""
+    if len(sorted_u) == 0:
+        return np.zeros(len(x), dtype=bool)
+    i = np.minimum(np.searchsorted(sorted_u, x), len(sorted_u) - 1)
+    return sorted_u[i] == x
+
+
+def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_target: int, h1, eri,
                     norb: int, chunk0: int | None = None):
-    """Determinant-level Fock singles of the parents (|c|^2 descending), absent from the present
-    set, up to ``cap`` determinants (closed under alpha <-> beta exchange). Parents are taken in
-    growing chunks until enough distinct absent candidates exist or the parents run out.
-    Returns (a, b, info)."""
+    """Distinct determinant-level Fock singles of the parents (|c|^2 descending) absent from the
+    present set (closed under alpha <-> beta exchange), as unordered pairs (a <= b) with the max
+    first-order amplitude over parents. Parents are taken in growing chunks until the candidates
+    cover ``n_target`` determinants or the parents run out. Returns (a, b, amplitude, info)."""
     empty = np.empty(0, dtype=np.int64)
     pa = np.asarray(parent_a, dtype=np.int64)
     pb = np.asarray(parent_b, dtype=np.int64)
     pc = np.asarray(parent_c2, dtype=np.float64)
     pos = pc > 0
     pa, pb, pc = pa[pos], pb[pos], pc[pos]
-    info = dict(n_parents=0, n_candidates=0, n_absent=0, n_added=0, smin=0.0, smax=0.0)
-    if cap <= 0 or pa.size == 0:
-        return empty, empty, info
+    info = dict(n_parents=0, n_candidates=0, n_absent=0)
+    if n_target <= 0 or pa.size == 0:
+        return empty, empty, np.empty(0), info
     h1 = np.asarray(h1, dtype=np.float64)
     jt, jmk = _fock_tensors(h1, np.asarray(eri, dtype=np.float64))
     n_el = int(bin(int(pa[0])).count("1"))
     per_parent = max(2 * n_el * (norb - n_el), 1)
-    chunk = chunk0 or max(64, -(-cap // per_parent))
+    chunk = chunk0 or max(64, -(-n_target // per_parent))
 
-    pu = np.unique(np.concatenate([np.asarray(present_a, dtype=np.int64),
-                                   np.asarray(present_b, dtype=np.int64)]))
-    pkeys = np.sort(_keys(np.asarray(present_a, dtype=np.int64), np.asarray(present_b, dtype=np.int64), pu))
+    pa_, pb_ = np.asarray(present_a, dtype=np.int64), np.asarray(present_b, dtype=np.int64)
+    pu = np.unique(np.concatenate([pa_, pb_]))
+    pkeys = np.sort(_keys(pa_, pb_, pu))
 
     def absent_mask(xa, xb):
-        ia = np.searchsorted(pu, xa)
-        ib = np.searchsorted(pu, xb)
-        ina = (ia < len(pu)) & (pu[np.minimum(ia, len(pu) - 1)] == xa)
-        inb = (ib < len(pu)) & (pu[np.minimum(ib, len(pu) - 1)] == xb)
-        both = ina & inb
+        both = _member(pu, xa) & _member(pu, xb)
         out = np.ones(xa.size, dtype=bool)
         if both.any() and pkeys.size:
-            k = ia[both].astype(np.int64) * np.int64(len(pu)) + ib[both]
-            j = np.searchsorted(pkeys, k)
-            out[both] = ~((j < len(pkeys)) & (pkeys[np.minimum(j, len(pkeys) - 1)] == k))
+            k = np.searchsorted(pu, xa[both]).astype(np.int64) * np.int64(len(pu)) + np.searchsorted(pu, xb[both])
+            out[both] = ~_member(pkeys, k)
         return out
 
-    cand_a, cand_b, cand_s = [], [], []
+    ga = gb = empty
+    gs = np.empty(0)
     done = 0
     while True:
         sl = slice(done, min(done + chunk, pa.size))
@@ -388,21 +437,36 @@ def det_fock_inject(parent_a, parent_b, parent_c2, present_a, present_b, cap: in
         done = sl.stop
         ua, ub = _unordered(xa, xb)
         keep = absent_mask(ua, ub)
-        cand_a.append(ua[keep]); cand_b.append(ub[keep]); cand_s.append(xs[keep])
         info["n_candidates"] += int(xa.size)
-        ca, cb, cs = (np.concatenate(x) for x in (cand_a, cand_b, cand_s))
-        uu = np.unique(np.concatenate([ca, cb])) if ca.size else empty
-        keys, smax = _group_max(_keys(ca, cb, uu), cs) if ca.size else (empty, np.empty(0))
-        m = np.int64(max(len(uu), 1))
-        ga, gb = (uu[keys // m], uu[keys % m]) if keys.size else (empty, empty)
+        ca = np.concatenate([ga, ua[keep]]); cb = np.concatenate([gb, ub[keep]])
+        cs = np.concatenate([gs, xs[keep]])
+        if ca.size:
+            uu = np.unique(np.concatenate([ca, cb]))
+            keys, gs = _group_max(_keys(ca, cb, uu), cs)
+            m = np.int64(len(uu))
+            ga, gb = uu[keys // m], uu[keys % m]
         n_dets = int(np.where(ga == gb, 1, 2).sum())
-        cand_a, cand_b, cand_s = [ga], [gb], [smax]
-        if n_dets >= cap or done >= pa.size:
+        if n_dets >= n_target or done >= pa.size:
             break
         chunk *= 2
     info["n_parents"] = done
     info["n_absent"] = n_dets
-    fa, fb, taken = _take_unordered(ga, gb, smax, cap)
+    return ga, gb, gs, info
+
+
+def det_fock_inject(parent_a, parent_b, parent_c2, present_a, present_b, cap: int, h1, eri,
+                    norb: int, chunk0: int | None = None, allowed: np.ndarray | None = None):
+    """Determinant-level Fock singles (fock_candidates) taken in descending first-order amplitude
+    up to ``cap`` determinants (closed under alpha <-> beta exchange); with ``allowed`` (sorted
+    strings) only candidates whose two strings are both in it. Returns (a, b, info)."""
+    ga, gb, gs, info = fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, cap,
+                                       h1, eri, norb, chunk0)
+    info.update(n_added=0, smin=0.0, smax=0.0, n_allowed=int(ga.size))
+    if allowed is not None and ga.size:
+        ok = _member(allowed, ga) & _member(allowed, gb)
+        ga, gb, gs = ga[ok], gb[ok], gs[ok]
+        info["n_allowed"] = int(ga.size)
+    fa, fb, taken = _take_unordered(ga, gb, gs, cap)
     info["n_added"] = int(fa.size)
     if taken.size:
         info["smax"] = float(taken[0])
@@ -513,49 +577,111 @@ def new_cr_strings(u, p, n_elec: int, exclude: np.ndarray, n_new: int, rng):
     return cands, pc
 
 
-def trim_basis(carry: GdbCarry, dim: int, n_elec: int, new_strings: np.ndarray,
-               lam: float = 1.0, *, floor: tuple | None = None, fock: tuple | None = None):
-    """Subspace of the trim arm after the first solve: the carried determinants, HF, the Fock
+# Origin codes of the subspace determinants (logged with the weight they get in the solution).
+DET_ORIGINS = ("kept", "fock", "pair", "pair_cr", "sample")
+# Origin codes of the trim subspace's strings.
+STRING_ORIGINS = ("kept", "old", "fock", "cr")
+
+
+def _lookup(keys, vals, x):
+    """vals at x for x in the sorted keys, 0 elsewhere."""
+    keys = np.asarray(keys)
+    if len(keys) == 0:
+        return np.zeros(len(x))
+    idx = np.minimum(np.searchsorted(keys, x), len(keys) - 1)
+    return np.where(keys[idx] == x, np.asarray(vals, dtype=np.float64)[idx], 0.0)
+
+
+def _pair_string_weights(a, b, w):
+    """Per-string sum of w over the unordered pairs (a, b), counted for both strings when a != b."""
+    if len(a) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0)
+    off = a != b
+    u, inv = np.unique(np.concatenate([a, b[off]]), return_inverse=True)
+    return u, np.bincount(inv, weights=np.concatenate([w, w[off]]), minlength=len(u))
+
+
+def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
+               lam: float = 1.0, *, floor: tuple | None = None, fock: tuple | None = None,
+               smax: int = 0):
+    """Subspace of the trim arm after the first solve: the carried determinants and HF, the Fock
     singles (``fock`` = (h1, eri, norb, cap), or None) and string pairs by weight up to ``dim``.
 
-    String pool = every string of the previous solution, the injected strings and ``new_strings``;
-    weight = the previous solution's weight w(s) + lambda * p(s), p from ``floor`` = (recovered
-    strings, probabilities) (0 for strings not recovered), so every recovered string in the pool
-    can pair even where the previous coefficients vanish.
-    Returns (a, b, info)."""
+    Strings. With ``smax`` > 0 the subspace uses at most smax distinct strings: the
+    configuration-recovery strings ``cr_strings`` are a separate quota, and the other smax - |CR|
+    slots go to HF and to the candidates in descending predicted weight = the previous solution's
+    weight w(s) plus, for strings of Fock candidates, the sum of their candidates' squared
+    first-order amplitudes. The carried determinants, the Fock determinants and the pairs then use
+    only the chosen strings. smax = 0: every string of the previous solution and of the Fock
+    candidates.
+
+    Pairs: in descending w'(s) w'(t), w' = predicted weight + lambda * p(s), p from ``floor`` =
+    (recovered strings, probabilities), so recovered strings can pair even where the previous
+    coefficients vanish.
+
+    Returns (a, b, codes, info): codes index DET_ORIGINS; info["strings"] = (strings, origin code
+    in STRING_ORIGINS, predicted weight w') for the subspace's strings."""
+    empty = np.empty(0, dtype=np.int64)
     hf = np.int64((1 << n_elec) - 1)
     ka, kb = carry.a, carry.b
     if not np.any((ka == hf) & (kb == hf)):
         ka, kb = np.concatenate([[hf], ka]), np.concatenate([[hf], kb])
-    info = dict(kept=int(ka.size), fock=0, pairs=0, lam=float(lam), n_strings=0, n_new=0,
-                fock_info=None)
-    fa = fb = np.empty(0, dtype=np.int64)
+    info = dict(kept=0, kept_dropped=0, fock=0, pairs=0, lam=float(lam), n_strings=0, n_cr=0,
+                n_kept_strings=0, n_old=0, n_fock_strings=0, fock_info=None)
+
+    # Fock candidates (absent from the carried set) and the predicted weight of their strings
+    ga = gb = empty
+    gs = np.empty(0)
     if fock is not None:
         h1, eri, norb, cap = fock
-        fa, fb, finfo = det_fock_inject(carry.a, carry.b, carry.c2, ka, kb, cap, h1, eri, norb)
-        info["fock"] = int(fa.size)
-        info["fock_info"] = finfo
+        ga, gb, gs, info["fock_info"] = fock_candidates(carry.a, carry.b, carry.c2, ka, kb, cap,
+                                                         h1, eri, norb)
+    fu, fw = _pair_string_weights(ga, gb, gs * gs)
 
-    # string pool: every string of the previous solution, the injected ones and the new CR strings;
-    # weight = old weight + lambda * p
-    base = np.unique(np.concatenate([carry.strings, ka, kb, fa, fb]))
-    new_strings = np.asarray(new_strings, dtype=np.int64)
-    fresh = ~np.isin(new_strings, base)
-    pool = np.unique(np.concatenate([base, new_strings]))
+    # the subspace's strings: CR quota + the rest by predicted weight
+    s_carry = np.unique(np.concatenate([ka, kb]))
+    cr = np.setdiff1d(np.asarray(cr_strings, dtype=np.int64), np.union1d(carry.strings, s_carry))
+    cand = np.setdiff1d(np.union1d(np.union1d(carry.strings, s_carry), fu), cr)
+    if smax:
+        w_cand = _lookup(carry.strings, carry.weights, cand) + _lookup(fu, fw, cand)
+        w_cand[cand == hf] = np.inf
+        free = max(int(smax) - cr.size, 1)
+        pick = np.flatnonzero(w_cand > 0)
+        pick = pick[np.argsort(-w_cand[pick], kind="stable")[:free]]
+        chosen = np.sort(cand[pick])
+    else:
+        chosen = cand
+    pool = np.unique(np.concatenate([chosen, cr]))
 
-    def lookup(keys, vals):
-        if len(keys) == 0:
-            return np.zeros(pool.size)
-        idx = np.minimum(np.searchsorted(keys, pool), len(keys) - 1)
-        return np.where(keys[idx] == pool, vals[idx], 0.0)
-
-    w_pool = lookup(carry.strings, carry.weights)
-    if floor is not None:
-        w_pool = w_pool + lam * lookup(np.asarray(floor[0]), np.asarray(floor[1], dtype=np.float64))
+    # carried determinants within the chosen strings
+    ok = _member(pool, ka) & _member(pool, kb)
+    info["kept_dropped"] = int((~ok).sum())
+    ka, kb = ka[ok], kb[ok]
+    info["kept"] = int(ka.size)
+    s_kept = np.unique(np.concatenate([ka, kb]))
+    old = _member(np.asarray(carry.strings), pool)
+    s_codes = np.where(_member(s_kept, pool), 0, np.where(_member(cr, pool), 3, np.where(old, 1, 2)))
     info["n_strings"] = int(pool.size)
-    info["n_new"] = int(fresh.sum())
-    info["n_weighted"] = int((w_pool > 0).sum())
+    info["n_kept_strings"] = int((s_codes == 0).sum())
+    info["n_cr"] = int((s_codes == 3).sum())
+    info["n_old"] = int((s_codes == 1).sum())
+    info["n_fock_strings"] = int((s_codes == 2).sum())
 
+    # Fock determinants within the chosen strings
+    fa = fb = empty
+    if fock is not None:
+        ok = _member(pool, ga) & _member(pool, gb)
+        fa, fb, taken = _take_unordered(ga[ok], gb[ok], gs[ok], cap)
+        info["fock"] = int(fa.size)
+        info["fock_info"].update(n_allowed=int(ok.sum()),
+                                 smax=float(taken[0]) if taken.size else 0.0,
+                                 smin=float(taken[-1]) if taken.size else 0.0)
+
+    # pairs by predicted weight (+ lambda * p)
+    w_pool = _lookup(carry.strings, carry.weights, pool) + _lookup(fu, fw, pool)
+    if floor is not None:
+        w_pool = w_pool + lam * _lookup(np.asarray(floor[0]), np.asarray(floor[1]), pool)
+    info["n_weighted"] = int((w_pool > 0).sum())
     present_a = np.concatenate([ka, fa])
     present_b = np.concatenate([kb, fb])
     pi, pj = np.searchsorted(pool, present_a), np.searchsorted(pool, present_b)
@@ -563,7 +689,11 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, new_strings: np.ndarray,
     excl = np.unique(np.minimum(pi, pj).astype(np.int64) * n + np.maximum(pi, pj))
     i, j = topk_pairs(w_pool, int(dim) - int(present_a.size), excl)
     info["pairs"] = int(i.size)
-    return np.concatenate([present_a, pool[i]]), np.concatenate([present_b, pool[j]]), info
+    is_cr = s_codes == 3
+    codes = np.concatenate([np.zeros(ka.size, np.int8), np.ones(fa.size, np.int8),
+                            np.where(is_cr[i] | is_cr[j], 3, 2).astype(np.int8)])
+    info["strings"] = (pool, s_codes.astype(np.int8), w_pool)
+    return (np.concatenate([present_a, pool[i]]), np.concatenate([present_b, pool[j]]), codes, info)
 
 
 # ── pair: 2 x 2 products of the recovered shots ──────────────────────────────
@@ -574,7 +704,8 @@ def pair_basis(bitstrings_post, norb: int, n_elec: int, carry: GdbCarry | None, 
     carried determinants and HF. ``dmax`` > 0 caps the dimension by dropping sample determinants
     at random (an exchange pair at a time). ``fock`` = (h1, eri, fmax): determinant-level Fock
     singles of the carried determinants, at most fmax * (sample determinants), each replacing a
-    dropped sample determinant so the dimension stays. Returns (a, b, info)."""
+    dropped sample determinant so the dimension stays. Returns (a, b, codes, info), codes index
+    DET_ORIGINS (kept = carried / HF, fock, sample)."""
     alpha, beta = spin_halves(np.asarray(bitstrings_post), norb)
     sa, sb = unique_dets(np.concatenate([alpha, beta, alpha, beta]),
                          np.concatenate([beta, alpha, alpha, beta]))
@@ -621,5 +752,7 @@ def pair_basis(bitstrings_post, norb: int, n_elec: int, carry: GdbCarry | None, 
     info["dropped"] = n_sample - int(sa.size)
     a = np.concatenate([fixed_a, fa, sa])
     b = np.concatenate([fixed_b, fb, sb])
+    codes = np.concatenate([np.zeros(fixed_a.size, np.int8), np.ones(fa.size, np.int8),
+                            np.full(sa.size, 4, np.int8)])
     info["dim"] = int(a.size)
-    return a, b, info
+    return a, b, codes, info

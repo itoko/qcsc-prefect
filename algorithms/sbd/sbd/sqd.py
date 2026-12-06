@@ -1352,6 +1352,8 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
         )
         ci = np.asarray(ci, dtype=np.int64)
         da, db = np.repeat(ci, ci.size), np.tile(ci, ci.size)
+        codes = np.full(da.size, 2, np.int8)
+        string_info = None
         detail = f"product of {ci.size} strings"
     elif cfg.cr == "trim":
         kept_strings = np.unique(np.concatenate([carry.a, carry.b]))
@@ -1363,18 +1365,23 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
         fock = None
         if cfg.fock == "det":
             fock = (h1, eri, norb, int(cfg.fmax * (int(sqd_dim) - carry.a.size)))
-        da, db, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, lam,
-                                            floor=(u_rec, p_rec), fock=fock)
+        da, db, codes, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, lam,
+                                                   floor=(u_rec, p_rec), fock=fock, smax=cfg.smax)
+        string_info = info["strings"]
         fi = info["fock_info"] or {}
-        detail = (f"kept {info['kept']}, fock {info['fock']} (parents {fi.get('n_parents', 0)}, "
-                  f"candidates {fi.get('n_candidates', 0)}, absent {fi.get('n_absent', 0)}, "
-                  f"score {fi.get('smin', 0.0):.3e}..{fi.get('smax', 0.0):.3e}), pairs {info['pairs']}; "
-                  f"strings {info['n_strings']} (weighted {info['n_weighted']}, new CR {info['n_new']} "
-                  f"of {n_new}, lambda {lam:.3e})")
+        detail = (f"kept {info['kept']} (dropped {info['kept_dropped']}), fock {info['fock']} "
+                  f"(parents {fi.get('n_parents', 0)}, candidates {fi.get('n_candidates', 0)}, "
+                  f"absent {fi.get('n_absent', 0)}, within strings {fi.get('n_allowed', 0)}, "
+                  f"amplitude {fi.get('smin', 0.0):.3e}..{fi.get('smax', 0.0):.3e}), pairs {info['pairs']}; "
+                  f"strings {info['n_strings']} of max {cfg.smax or 'none'} (kept-det strings "
+                  f"{info['n_kept_strings']}, old {info['n_old']}, fock {info['n_fock_strings']}, "
+                  f"CR {info['n_cr']} of {n_new}; "
+                  f"weighted {info['n_weighted']}, lambda {lam:.3e})")
     else:
         fock = (h1, eri, cfg.fmax) if cfg.fock == "det" else None
-        da, db, info = gdb_basis.pair_basis(bitstrings_post, norb, num_elec, carry, dmax=cfg.dmax,
-                                            fock=fock, rng=rng)
+        da, db, codes, info = gdb_basis.pair_basis(bitstrings_post, norb, num_elec, carry,
+                                                   dmax=cfg.dmax, fock=fock, rng=rng)
+        string_info = None
         fi = info["fock_info"] or {}
         detail = (f"sample {info['sample']}, carried {info['carried']}, fock {info['fock']} "
                   f"(parents {fi.get('n_parents', 0)}, absent {fi.get('n_absent', 0)}), "
@@ -1394,13 +1401,15 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
             dets=(da, db),
         )
     )
+    origin = dict(a=da, b=db, codes=codes, strings=string_info)
     del da, db
     t1 = perf_counter()
     root = cfg.state_dir or os.path.join(str(davidson_solver.root_dir), "gdb_carry")
     os.makedirs(root, exist_ok=True)
     out = os.path.join(root, f"gdb_carry_t{trial_index:03d}_w{walker_index}_r{step:03d}_b{batch}.npz")
     cinfo = gdb_basis.make_carry(sbd_result.gdb_wf_path, norb, cfg.rho, out,
-                                 closure="2x2" if cfg.cr == "pair" else "swap")
+                                 closure="2x2" if cfg.cr == "pair" else "swap", origin=origin)
+    del origin
     files.append(out)
     job_dir = os.path.dirname(sbd_result.gdb_wf_path)
     for name in ("dets.bin", os.path.basename(sbd_result.gdb_wf_path)):
@@ -1414,6 +1423,15 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
                 cinfo["kept_weight"], cinfo["n_strings"],
                 "n/a" if sbd_result.spin_square is None else f"{sbd_result.spin_square:.6f}",
                 perf_counter() - t1)
+    ow = cinfo.get("origin") or {}
+    logger.info("[gdb-origin] trial %d step %d batch %d: weight by determinant origin %s",
+                trial_index, step, batch + 1,
+                ", ".join(f"{k} {v:.6f}" for k, v in ow.get("det", {}).items()))
+    if ow.get("string"):
+        logger.info("[gdb-origin] trial %d step %d batch %d: strings by origin (n, predicted -> actual "
+                    "weight, spearman) %s", trial_index, step, batch + 1,
+                    "; ".join(f"{k} {n} {pr:.4e} -> {ac:.4e} rho {rho:.3f}"
+                              for k, (n, pr, ac, rho) in ow["string"].items()))
     rows = gdb_basis.bool_rows(cinfo["top_strings"][: math.isqrt(int(sqd_dim))], norb)
     sbd_result = dataclasses.replace(sbd_result, gdb_carry_path=out, gdb_wf_path=None)
     return sbd_result, rows, int(cinfo["dim"])

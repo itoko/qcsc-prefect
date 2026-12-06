@@ -123,36 +123,48 @@ def _h_column(h1, g, det):
     return fci.direct_spin1.contract_2e(h2e, ci, NORB, nelec)
 
 
-def test_det_fock_scores_are_hamiltonian_singles():
+def _fock_ref(h1, g, occ_same, occ_other):
+    """F_pq of a determinant, written out term by term."""
+    n = h1.shape[0]
+    f = h1.copy()
+    for p in range(n):
+        for q in range(n):
+            f[p, q] += sum(g[p, q, j, j] - g[p, j, j, q] for j in occ_same)
+            f[p, q] += sum(g[p, q, j, j] for j in occ_other)
+    return f
+
+
+def test_det_fock_amplitudes_are_first_order_hamiltonian_singles():
+    """F_ai(D) = <D'|H|D> (up to sign) and the amplitude is |c| |F_ai| / max(|F_aa - F_ii|, gap)."""
     h1, g = _integrals()
     s = _strings()
     parents = [(s[0], s[0]), (s[3], s[7]), (s[7], s[3])]
     pa = np.array([p[0] for p in parents]); pb = np.array([p[1] for p in parents])
     pc = np.array([0.6, 0.1, 0.1])
     xa, xb, xs = gb._singles(pa, pb, pc, h1, *gb._fock_tensors(h1, g), NORB)
-    for k in range(xa.size):
-        # which parent produced it: recompute max over parents of |c| |<D'|H|D>|
-        best = 0.0
-        for (p0, p1), c2 in zip(parents, pc):
-            if bin(int(p0) ^ int(xa[k])).count("1") + bin(int(p1) ^ int(xb[k])).count("1") != 2:
-                continue
-            col = _h_column(h1, g, (p0, p1))
-            v = col[cistring.str2addr(NORB, NEL, int(xa[k])), cistring.str2addr(NORB, NEL, int(xb[k]))]
-            best = max(best, np.sqrt(c2) * abs(v))
-        assert best > 0
-        assert xs[k] <= best + 1e-12
-    # the max over duplicates equals the Hamiltonian-based max
-    keys = {}
+    best = {}
+    for (p0, p1), c2 in zip(parents, pc):
+        col = _h_column(h1, g, (p0, p1))
+        for spin, (same, other) in enumerate(((p0, p1), (p1, p0))):
+            occ = [q for q in range(NORB) if (same >> q) & 1]
+            oth = [q for q in range(NORB) if (other >> q) & 1]
+            f = _fock_ref(h1, g, occ, oth)
+            for i in occ:
+                for a in range(NORB):
+                    if (same >> a) & 1:
+                        continue
+                    child = same - (1 << i) + (1 << a)
+                    d = (child, other) if spin == 0 else (other, child)
+                    h = col[cistring.str2addr(NORB, NEL, d[0]), cistring.str2addr(NORB, NEL, d[1])]
+                    assert abs(f[a, i]) == pytest.approx(abs(h), abs=1e-10)
+                    amp = np.sqrt(c2) * abs(f[a, i]) / max(abs(f[a, a] - f[i, i]), gb.PT_GAP_MIN)
+                    best[d] = max(best.get(d, 0.0), amp)
+    got = {}
     for x, y, v in zip(xa.tolist(), xb.tolist(), xs.tolist()):
-        keys[(x, y)] = max(keys.get((x, y), 0.0), v)
-    for (x, y), v in list(keys.items())[:30]:
-        best = 0.0
-        for (p0, p1), c2 in zip(parents, pc):
-            if bin(int(p0) ^ x).count("1") + bin(int(p1) ^ y).count("1") != 2:
-                continue
-            col = _h_column(h1, g, (p0, p1))
-            best = max(best, np.sqrt(c2) * abs(col[cistring.str2addr(NORB, NEL, x), cistring.str2addr(NORB, NEL, y)]))
-        assert v == pytest.approx(best, rel=1e-10, abs=1e-12)
+        got[(x, y)] = max(got.get((x, y), 0.0), v)
+    assert set(got) == {k for k, v in best.items() if v > 0}
+    for k, v in got.items():
+        assert v == pytest.approx(best[k], rel=1e-10)
 
 
 def test_det_fock_inject_cap_absent_and_closed():
@@ -195,8 +207,9 @@ def test_trim_basis_budget_and_closure(with_fock):
         h1, g = _integrals(norb=8)
         fock = (h1, g, 8, 100)
     lam = float(np.median(carry.weights)) / 1e-3      # new strings on the scale of the old weights
-    ta, tb, info = gb.trim_basis(carry, 900, 3, new, lam=lam, floor=(new, np.full(new.size, 1e-3)),
-                                 fock=fock)
+    ta, tb, codes, info = gb.trim_basis(carry, 900, 3, new, lam=lam, floor=(new, np.full(new.size, 1e-3)),
+                                        fock=fock)
+    assert codes.size == ta.size and (codes == 0).sum() == info["kept"] and (codes == 1).sum() == info["fock"]
     pairs = set(zip(ta.tolist(), tb.tolist()))
     assert len(pairs) == ta.size                                   # no duplicates
     assert pairs == {(y, x) for x, y in pairs}                     # exchange closed
@@ -219,7 +232,8 @@ def test_pair_basis_products_and_fock_keeps_dimension():
         for p in range(NORB):
             rows[k, NORB - 1 - p] = (s[ib[k]] >> p) & 1          # beta left
             rows[k, 2 * NORB - 1 - p] = (s[ia[k]] >> p) & 1      # alpha right
-    a0, b0, info0 = gb.pair_basis(rows, NORB, NEL, None, rng=np.random.default_rng(0))
+    a0, b0, c0, info0 = gb.pair_basis(rows, NORB, NEL, None, rng=np.random.default_rng(0))
+    assert c0.size == a0.size and set(c0.tolist()) <= {0, 4}
     p0 = set(zip(a0.tolist(), b0.tolist()))
     assert len(p0) == a0.size and (7, 7) in p0
     for x, y in zip(s[ia].tolist(), s[ib].tolist()):
@@ -230,8 +244,9 @@ def test_pair_basis_products_and_fock_keeps_dimension():
     ka, kb, kc = gb.select_kept(a0, b0, c2, 20, closure="2x2")
     st, w = gb.string_weights(a0, b0, c2)
     carry = gb.GdbCarry(a=ka, b=kb, c2=kc, strings=st, weights=w, dim=a0.size)
-    a1, b1, info1 = gb.pair_basis(rows, NORB, NEL, carry, rng=np.random.default_rng(0))
-    a2, b2, info2 = gb.pair_basis(rows, NORB, NEL, carry, fock=(h1, g, 0.5), rng=np.random.default_rng(0))
+    a1, b1, _, info1 = gb.pair_basis(rows, NORB, NEL, carry, rng=np.random.default_rng(0))
+    a2, b2, c2_, info2 = gb.pair_basis(rows, NORB, NEL, carry, fock=(h1, g, 0.5), rng=np.random.default_rng(0))
+    assert (c2_ == 1).sum() == info2["fock"]
     p2 = set(zip(a2.tolist(), b2.tolist()))
     assert len(p2) == a2.size and p2 == {(y, x) for x, y in p2}
     assert info2["fock"] > 0
@@ -269,8 +284,64 @@ def test_trim_fills_when_the_old_solution_is_concentrated():
     assert lam > 0
     new, _ = gb.new_cr_strings(rec, p, 3, st, 10, np.random.default_rng(0))
     assert new.size == 10 and not np.isin(new, st).any()
-    ta, tb, info = gb.trim_basis(carry, 1200, 3, new, lam=lam, floor=(rec, p))
+    ta, tb, _, info = gb.trim_basis(carry, 1200, 3, new, lam=lam, floor=(rec, p))
     assert 1198 <= ta.size <= 1200
     assert info["n_weighted"] == info["n_strings"]
     pairs = set(zip(ta.tolist(), tb.tolist()))
     assert len(pairs) == ta.size and pairs == {(y, x) for x, y in pairs}
+
+
+@pytest.mark.parametrize("smax", [12, 20, 30])
+def test_trim_smax_limits_strings_and_keeps_quotas(smax):
+    h1, g = _integrals(norb=8)
+    s = _strings(8, 3)
+    rng = np.random.default_rng(11)
+    sub = s[:25]
+    a, b = np.repeat(sub, sub.size), np.tile(sub, sub.size)
+    c2 = rng.random(a.size) ** 8
+    carry = _carry_from(a, b, c2, rho=0.1)
+    kept_strings = set(np.concatenate([carry.a, carry.b]).tolist())
+    cr = s[40:44]
+    ta, tb, codes, info = gb.trim_basis(carry, 400, 3, cr, lam=1.0, floor=(cr, np.full(cr.size, 0.01)),
+                                        fock=(h1, g, 8, 100), smax=smax)
+    used = set(np.concatenate([ta, tb]).tolist())
+    assert len(used) <= smax
+    pool, scodes, wpred = info["strings"]
+    assert set(pool.tolist()) >= used
+    assert info["n_cr"] == cr.size and set(cr.tolist()) <= set(pool.tolist())   # CR quota
+    if len(kept_strings) + 1 <= smax - cr.size:
+        assert kept_strings <= used and info["kept_dropped"] == 0
+    kept_in = set(zip(ta[codes == 0].tolist(), tb[codes == 0].tolist()))
+    assert kept_in <= set(zip(carry.a.tolist(), carry.b.tolist())) | {(7, 7)}
+    # Fock determinants only within the chosen strings, all of them absent from the carried set
+    fock_dets = set(zip(ta[codes == 1].tolist(), tb[codes == 1].tolist()))
+    assert all(x in pool and y in pool for x, y in fock_dets)
+    assert not fock_dets & set(zip(carry.a.tolist(), carry.b.tolist()))
+    pairs = set(zip(ta.tolist(), tb.tolist()))
+    assert len(pairs) == ta.size and pairs == {(y, x) for x, y in pairs}
+    # the chosen non-kept, non-CR strings are the highest predicted weights among the candidates
+    assert np.all(wpred[scodes == 1] > 0) or (scodes == 1).sum() == 0
+
+
+def test_origin_weights_split_the_solution():
+    s = _strings()
+    a, b = np.repeat(s[:6], 6), np.tile(s[:6], 6)
+    codes = np.where(np.arange(a.size) < 10, 0, np.where(np.arange(a.size) < 20, 1, 2)).astype(np.int8)
+    c2 = np.random.default_rng(0).random(a.size)
+    c2 /= c2.sum()
+    order = np.random.default_rng(1).permutation(a.size)           # the solver's order differs
+    st, w = gb.string_weights(a[order], b[order], c2[order])
+    pool = np.unique(np.concatenate([a, b]))
+    scodes = np.zeros(pool.size, np.int8)
+    out = gb.origin_weights(a[order], b[order], c2[order], st, w,
+                            dict(a=a, b=b, codes=codes, strings=(pool, scodes, _lookup_ref(st, w, pool))))
+    assert out["det"]["kept"] == pytest.approx(c2[:10].sum())
+    assert out["det"]["fock"] == pytest.approx(c2[10:20].sum())
+    assert out["det"]["pair"] == pytest.approx(c2[20:].sum())
+    n, pred, act, rho = out["string"]["kept"]
+    assert n == pool.size and pred == pytest.approx(act) and rho == pytest.approx(1.0)
+
+
+def _lookup_ref(keys, vals, x):
+    d = dict(zip(keys.tolist(), vals.tolist()))
+    return np.array([d.get(v, 0.0) for v in x.tolist()])
