@@ -1355,19 +1355,22 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
         detail = f"product of {ci.size} strings"
     elif cfg.cr == "trim":
         kept_strings = np.unique(np.concatenate([carry.a, carry.b]))
-        n_new = cfg.new_strings if cfg.new_strings >= 0 else max(math.isqrt(int(sqd_dim)) - 1 - kept_strings.size, 0)
-        new, p_new, lam = gdb_basis.new_cr_strings(
-            bitstrings_post, probs_post, norb, num_elec, kept_strings, n_new, rng,
-            ref_strings=carry.strings, ref_weights=carry.weights)
+        n_new = cfg.new_strings if cfg.new_strings >= 0 else math.isqrt(int(sqd_dim))
+        u_rec, p_rec = gdb_basis.recovered_strings(bitstrings_post, probs_post, norb)
+        lam = gdb_basis.weight_scale(u_rec, p_rec, carry.strings, carry.weights)
+        new, _ = gdb_basis.new_cr_strings(u_rec, p_rec, num_elec,
+                                          np.union1d(carry.strings, kept_strings), n_new, rng)
         fock = None
         if cfg.fock == "det":
             fock = (h1, eri, norb, int(cfg.fmax * (int(sqd_dim) - carry.a.size)))
-        da, db, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, p_new, lam, fock=fock)
+        da, db, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, lam,
+                                            floor=(u_rec, p_rec), fock=fock)
         fi = info["fock_info"] or {}
         detail = (f"kept {info['kept']}, fock {info['fock']} (parents {fi.get('n_parents', 0)}, "
                   f"candidates {fi.get('n_candidates', 0)}, absent {fi.get('n_absent', 0)}, "
                   f"score {fi.get('smin', 0.0):.3e}..{fi.get('smax', 0.0):.3e}), pairs {info['pairs']}; "
-                  f"strings {info['n_strings']} (new CR {info['n_new']} of {n_new}, lambda {lam:.3e})")
+                  f"strings {info['n_strings']} (weighted {info['n_weighted']}, new CR {info['n_new']} "
+                  f"of {n_new}, lambda {lam:.3e})")
     else:
         fock = (h1, eri, cfg.fmax) if cfg.fock == "det" else None
         da, db, info = gdb_basis.pair_basis(bitstrings_post, norb, num_elec, carry, dmax=cfg.dmax,
@@ -1405,10 +1408,10 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
             os.remove(os.path.join(job_dir, name))
         except FileNotFoundError:
             pass
-    logger.info("[gdb] trial %d step %d batch %d: solved %d determinants, carried %d (weight %.6f), "
-                "%d strings in the solution, <S^2> %s (%.1f s)",
-                trial_index, step, batch + 1, cinfo["dim"], cinfo["kept"], cinfo["kept_weight"],
-                cinfo["n_strings"],
+    logger.info("[gdb] trial %d step %d batch %d: solved %d determinants (%d with c != 0), carried %d "
+                "(weight %.6f), %d strings in the solution, <S^2> %s (%.1f s)",
+                trial_index, step, batch + 1, cinfo["dim"], cinfo["nonzero"], cinfo["kept"],
+                cinfo["kept_weight"], cinfo["n_strings"],
                 "n/a" if sbd_result.spin_square is None else f"{sbd_result.spin_square:.6f}",
                 perf_counter() - t1)
     rows = gdb_basis.bool_rows(cinfo["top_strings"][: math.isqrt(int(sqd_dim))], norb)

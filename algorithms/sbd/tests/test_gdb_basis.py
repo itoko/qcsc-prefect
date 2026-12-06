@@ -195,7 +195,8 @@ def test_trim_basis_budget_and_closure(with_fock):
         h1, g = _integrals(norb=8)
         fock = (h1, g, 8, 100)
     lam = float(np.median(carry.weights)) / 1e-3      # new strings on the scale of the old weights
-    ta, tb, info = gb.trim_basis(carry, 900, 3, new, np.full(new.size, 1e-3), lam=lam, fock=fock)
+    ta, tb, info = gb.trim_basis(carry, 900, 3, new, lam=lam, floor=(new, np.full(new.size, 1e-3)),
+                                 fock=fock)
     pairs = set(zip(ta.tolist(), tb.tolist()))
     assert len(pairs) == ta.size                                   # no duplicates
     assert pairs == {(y, x) for x, y in pairs}                     # exchange closed
@@ -236,3 +237,40 @@ def test_pair_basis_products_and_fock_keeps_dimension():
     assert info2["fock"] > 0
     assert a1.size - 1 <= a2.size <= a1.size
     assert set(zip(ka.tolist(), kb.tolist())) <= p2
+
+
+def test_select_kept_drops_zero_coefficients():
+    s = _strings()
+    a, b = np.repeat(s, s.size), np.tile(s, s.size)
+    c2 = np.zeros(a.size)
+    c2[:30] = np.linspace(1.0, 0.1, 30)
+    ka, kb, kc = gb.select_kept(a, b, c2, 300)
+    assert ka.size < 60 and np.all(kc > 0)
+    nz = set(zip(a[:30].tolist(), b[:30].tolist()))
+    assert nz <= set(zip(ka.tolist(), kb.tolist()))
+
+
+def test_trim_fills_when_the_old_solution_is_concentrated():
+    """Almost every coefficient of the previous solution is zero (the first solve from HF): the
+    carried set is small, and the budget is still filled through the sampled-probability floor."""
+    s = _strings(8, 3)
+    sub = s[:40]
+    a, b = np.repeat(sub, sub.size), np.tile(sub, sub.size)
+    c2 = np.zeros(a.size)
+    c2[(a == 7) & (b == 7)] = 0.9
+    c2[(a == 7) & (b == sub[1])] = c2[(a == sub[1]) & (b == 7)] = 0.05
+    ka, kb, kc = gb.select_kept(a, b, c2, a.size // 2)
+    st, w = gb.string_weights(a, b, c2)
+    carry = gb.GdbCarry(a=ka, b=kb, c2=kc, strings=st, weights=w, dim=a.size)
+    assert carry.a.size == 3
+    rec = np.unique(np.concatenate([sub, s[40:50]]))
+    p = np.full(rec.size, 1.0 / rec.size)
+    lam = gb.weight_scale(rec, p, st, w)
+    assert lam > 0
+    new, _ = gb.new_cr_strings(rec, p, 3, st, 10, np.random.default_rng(0))
+    assert new.size == 10 and not np.isin(new, st).any()
+    ta, tb, info = gb.trim_basis(carry, 1200, 3, new, lam=lam, floor=(rec, p))
+    assert 1198 <= ta.size <= 1200
+    assert info["n_weighted"] == info["n_strings"]
+    pairs = set(zip(ta.tolist(), tb.tolist()))
+    assert len(pairs) == ta.size and pairs == {(y, x) for x, y in pairs}

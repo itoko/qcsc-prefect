@@ -11,7 +11,8 @@ Two ways to build the next subspace from the previous solution (``SBD_BASIS=gdb`
   Later solves keep the top ``GDB_RHO * D`` determinants of the previous solution by |c|^2 (closed
   under alpha <-> beta exchange), optionally add determinant-level Fock singles (``GDB_FOCK=det``),
   and fill the rest of the budget D with string pairs (s, t) in the order of w(s) * w(t), w = the
-  string weights of the previous solution (new configuration-recovery strings get lambda * p).
+  string weight of the previous solution plus lambda * p for the recovered strings (p their
+  sampled probability), with isqrt(D) new configuration-recovery strings drawn each solve.
 * ``pair``: the 2 x 2 products {a, b} x {a, b} of every recovered shot (a, b), plus the carried
   determinants (same closure) and HF; the dimension is whatever this gives.
 
@@ -46,7 +47,7 @@ class GdbConfig:
     fock: str            # "none" | "det"
     fmax: float          # Fock cap: fmax * (new slots)
     dmax: int            # pair: dimension cap (0 = none)
-    new_strings: int     # trim: new CR strings per solve (-1 = isqrt(D) - 1 - carried strings)
+    new_strings: int     # trim: new CR strings per solve (-1 = isqrt(D), the TPB string budget)
     state_dir: str       # where the carried-determinant files go ("" = next to the solver dirs)
 
 
@@ -253,12 +254,16 @@ def string_weights(a, b, c2):
 
 
 def select_kept(a, b, c2, n_keep: int, closure: str = "swap"):
-    """Top determinants by |c|^2, closed under alpha <-> beta exchange, at most n_keep of them
+    """Top determinants by |c|^2, closed under alpha <-> beta exchange, at most n_keep of them;
+    only determinants with |c|^2 > 0 (a pair counts if either orientation has it) are kept
     (closure "2x2" also adds (a, a) and (b, b) for every kept (a, b), beyond n_keep, with score 0).
     Returns (a, b, c2) in descending |c|^2 (an exchange partner gets the pair's max)."""
-    ua, ub = _unordered(np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64))
+    c2 = np.asarray(c2, dtype=np.float64)
+    nz = c2 > 0
+    ua, ub = _unordered(np.asarray(a, dtype=np.int64)[nz], np.asarray(b, dtype=np.int64)[nz])
+    c2 = c2[nz]
     u = np.unique(np.concatenate([ua, ub]))
-    keys, gmax = _group_max(_keys(ua, ub, u), np.asarray(c2, dtype=np.float64))
+    keys, gmax = _group_max(_keys(ua, ub, u), c2)
     m = np.int64(len(u))
     ka, kb, kc = _take_unordered(u[keys // m], u[keys % m], gmax, n_keep)
     off = ka != kb
@@ -284,11 +289,12 @@ def make_carry(wf_path, norb: int, rho: float, out_path, *, closure: str = "swap
     ka, kb, kc = select_kept(a, b, c2, int(rho * dim), closure=closure)
     tmp = str(out_path) + ".tmp"
     with open(tmp, "wb") as fh:
-        np.savez(fh, a=ka, b=kb, c2=kc.astype(np.float32), strings=strings, weights=weights,
+        np.savez(fh, a=ka, b=kb, c2=kc.astype(np.float64), strings=strings, weights=weights,
                  dim=np.int64(dim))
     os.replace(tmp, out_path)
     return dict(dim=dim, kept=len(ka), kept_weight=float(kc.sum()) / max(float(c2.sum()), 1e-300),
-                n_strings=int(len(strings)), top_strings=strings[np.argsort(-weights, kind="stable")])
+                nonzero=int((c2 > 0).sum()), n_strings=int(len(strings)),
+                top_strings=strings[np.argsort(-weights, kind="stable")])
 
 
 def load_carry(path) -> GdbCarry:
@@ -468,47 +474,54 @@ def topk_pairs(weights: np.ndarray, n_dets: int, exclude_keys: np.ndarray):
     return xa, xb
 
 
-def new_cr_strings(bitstrings_post, probs_post, norb: int, n_elec: int, exclude: np.ndarray,
-                   n_new: int, rng, ref_strings=None, ref_weights=None):
-    """Draw up to n_new recovered strings (alpha and beta halves pooled, as subsample_close_shell)
-    not in ``exclude`` and not HF, without replacement with probability ~ p.
-
-    lambda = the median of w / p over the recovered strings that also have a positive weight w in
-    (ref_strings, ref_weights) (1 if none), so that lambda * p is on the scale of w.
-    Returns (strings, p, lambda)."""
-    empty = (np.empty(0, dtype=np.int64), np.empty(0), 1.0)
+def recovered_strings(bitstrings_post, probs_post, norb: int):
+    """Recovered strings (alpha and beta halves pooled, as subsample_close_shell) and their
+    probabilities p (sorted by string)."""
     if len(bitstrings_post) == 0:
-        return empty
+        return np.empty(0, dtype=np.int64), np.empty(0)
     alpha, beta = spin_halves(np.asarray(bitstrings_post), norb)
     u, inv = np.unique(np.concatenate([alpha, beta]), return_inverse=True)
     p = np.bincount(inv, weights=np.tile(np.asarray(probs_post, dtype=np.float64), 2) / 2.0,
                     minlength=len(u))
-    lam = 1.0
-    if ref_strings is not None and len(ref_strings):
-        idx = np.searchsorted(ref_strings, u)
-        idx_c = np.minimum(idx, len(ref_strings) - 1)
-        hit = (idx < len(ref_strings)) & (ref_strings[idx_c] == u)
-        wr = np.where(hit, ref_weights[idx_c], 0.0)
-        ok = (wr > 0) & (p > 0)
-        if ok.any():
-            lam = float(np.median(wr[ok] / p[ok]))
-    if n_new <= 0:
-        return np.empty(0, dtype=np.int64), np.empty(0), lam
+    return u, p
+
+
+def weight_scale(u, p, ref_strings, ref_weights) -> float:
+    """lambda = the median of w / p over the recovered strings u that also have a positive weight
+    w in (ref_strings, ref_weights); 1 if none. lambda * p is then on the scale of w."""
+    if ref_strings is None or len(ref_strings) == 0 or len(u) == 0:
+        return 1.0
+    idx = np.searchsorted(ref_strings, u)
+    idx_c = np.minimum(idx, len(ref_strings) - 1)
+    hit = (idx < len(ref_strings)) & (ref_strings[idx_c] == u)
+    wr = np.where(hit, ref_weights[idx_c], 0.0)
+    ok = (wr > 0) & (p > 0)
+    return float(np.median(wr[ok] / p[ok])) if ok.any() else 1.0
+
+
+def new_cr_strings(u, p, n_elec: int, exclude: np.ndarray, n_new: int, rng):
+    """Draw up to n_new of the recovered strings (u, p) not in ``exclude`` and not HF, without
+    replacement with probability ~ p. Returns (strings, p)."""
+    if n_new <= 0 or len(u) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0)
     hf = (1 << n_elec) - 1
     mask = (u != hf) & ~np.isin(u, exclude)
     cands, pc = u[mask], p[mask]
-    if cands.size == 0:
-        return np.empty(0, dtype=np.int64), np.empty(0), lam
     if cands.size > n_new:
         pick = rng.choice(cands.size, size=n_new, replace=False, p=pc / pc.sum())
-        return cands[pick], pc[pick], lam
-    return cands, pc, lam
+        return cands[pick], pc[pick]
+    return cands, pc
 
 
-def trim_basis(carry: GdbCarry, dim: int, n_elec: int, new_strings: np.ndarray, new_p: np.ndarray,
-               lam: float = 1.0, *, fock: tuple | None = None):
+def trim_basis(carry: GdbCarry, dim: int, n_elec: int, new_strings: np.ndarray,
+               lam: float = 1.0, *, floor: tuple | None = None, fock: tuple | None = None):
     """Subspace of the trim arm after the first solve: the carried determinants, HF, the Fock
     singles (``fock`` = (h1, eri, norb, cap), or None) and string pairs by weight up to ``dim``.
+
+    String pool = every string of the previous solution, the injected strings and ``new_strings``;
+    weight = the previous solution's weight w(s) + lambda * p(s), p from ``floor`` = (recovered
+    strings, probabilities) (0 for strings not recovered), so every recovered string in the pool
+    can pair even where the previous coefficients vanish.
     Returns (a, b, info)."""
     hf = np.int64((1 << n_elec) - 1)
     ka, kb = carry.a, carry.b
@@ -523,20 +536,25 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, new_strings: np.ndarray, 
         info["fock"] = int(fa.size)
         info["fock_info"] = finfo
 
-    # string pool: carried / injected strings with their old weights, new CR strings lambda * p
-    base = np.unique(np.concatenate([ka, kb, fa, fb]))
-    ns = len(carry.strings)
-    idx = np.minimum(np.searchsorted(carry.strings, base), max(ns - 1, 0))
-    inside = (carry.strings[idx] == base) if ns else np.zeros(base.size, bool)
-    w_base = np.where(inside, carry.weights[idx], 0.0) if ns else np.zeros(base.size)
+    # string pool: every string of the previous solution, the injected ones and the new CR strings;
+    # weight = old weight + lambda * p
+    base = np.unique(np.concatenate([carry.strings, ka, kb, fa, fb]))
     new_strings = np.asarray(new_strings, dtype=np.int64)
     fresh = ~np.isin(new_strings, base)
-    pool = np.concatenate([base, new_strings[fresh]])
-    w_pool = np.concatenate([w_base, lam * np.asarray(new_p, dtype=np.float64)[fresh]])
-    order = np.argsort(pool)
-    pool, w_pool = pool[order], w_pool[order]
+    pool = np.unique(np.concatenate([base, new_strings]))
+
+    def lookup(keys, vals):
+        if len(keys) == 0:
+            return np.zeros(pool.size)
+        idx = np.minimum(np.searchsorted(keys, pool), len(keys) - 1)
+        return np.where(keys[idx] == pool, vals[idx], 0.0)
+
+    w_pool = lookup(carry.strings, carry.weights)
+    if floor is not None:
+        w_pool = w_pool + lam * lookup(np.asarray(floor[0]), np.asarray(floor[1], dtype=np.float64))
     info["n_strings"] = int(pool.size)
     info["n_new"] = int(fresh.sum())
+    info["n_weighted"] = int((w_pool > 0).sum())
 
     present_a = np.concatenate([ka, fa])
     present_b = np.concatenate([kb, fb])
