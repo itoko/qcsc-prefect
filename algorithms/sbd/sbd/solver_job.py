@@ -77,7 +77,11 @@ class SBDResult:
     """<S^2> the general-determinant-basis solver computed from its RDMs (basis="gdb", do_rdm != 0)."""
 
     gdb_wf_path: str | None = None
-    """The solved vector (sbd::SaveWavefunction file) of the general-determinant-basis solver."""
+    """The solved vector (sbd::SaveWavefunction file) of the general-determinant-basis solver; with
+    several ranks the file of rank 0 (all of them in gdb_wf_paths)."""
+
+    gdb_wf_paths: tuple[str, ...] | None = None
+    """The solved vector of every rank (wf00000r.bin, rank order; one file for a single rank)."""
 
     gdb_carry_path: str | None = None
     """The carried-determinant file the walker made from gdb_wf_path (sbd.gdb_basis.make_carry)."""
@@ -176,8 +180,11 @@ def _write_uhf_fcidump(
 
 def _build_solver_args(solver: "SBDSolverJob") -> list[str]:
     if getattr(solver, "basis", "tpb") == "gdb":
-        # native/main_gdb.cc: one process, determinants from dets.bin, carryover chosen in Python.
+        # native/main_gdb.cc: gdb_ranks processes (determinants distributed over b_comm), the
+        # determinants from dets.bin, carryover chosen in Python.
         args = [
+            "--b_comm_size", str(getattr(solver, "gdb_ranks", 1)),
+            "--t_comm_size", "1",
             "--method", "0",
             "--block", str(solver.block),
             "--iteration", str(solver.iteration),
@@ -190,6 +197,8 @@ def _build_solver_args(solver: "SBDSolverJob") -> list[str]:
             "--fcidump", "fcidump.txt",
             "--savename", "wf",
         ]
+        if getattr(solver, "cpu_subspace", 0):
+            args.extend(["--cpu_subspace", "1"])
         if solver.user_args:
             args.extend(list(solver.user_args))
         return args
@@ -363,12 +372,13 @@ def _read_files_gdb(*, work_dir: Path, norb: int, do_rdm: int = 0) -> SBDResult:
     path of the solved vector."""
     result = _read_files(work_dir=work_dir, norb=norb, method="rhf", do_rdm=do_rdm)
     s2_path = work_dir / "spin_square.txt"
-    wf = work_dir / "wf000000.bin"
+    wfs = sorted(str(f) for f in work_dir.glob("wf[0-9][0-9][0-9][0-9][0-9][0-9].bin"))
     return dataclasses.replace(
         result,
         gdb_dim=int(np.loadtxt(work_dir / "gdb_dim.txt")),
         spin_square=float(np.loadtxt(s2_path)) if s2_path.is_file() else None,
-        gdb_wf_path=str(wf) if wf.is_file() else None,
+        gdb_wf_path=wfs[0] if wfs else None,
+        gdb_wf_paths=tuple(wfs) if wfs else None,
     )
 
 
@@ -570,6 +580,25 @@ class SBDSolverJob(Block):
             "to run() as dets=(alpha, beta)."
         ),
     )
+    gdb_ranks: int = Field(
+        default=1,
+        ge=1,
+        title="GDB Ranks",
+        description=(
+            "basis='gdb': number of solver processes (--b_comm_size). The executable must start "
+            "this many MPI ranks (one GPU each for the GPU build)."
+        ),
+    )
+    cpu_subspace: int = Field(
+        default=0,
+        ge=0,
+        le=1,
+        title="CPU Subspace",
+        description=(
+            "basis='gdb', GPU build: 1 keeps the Davidson subspace vectors in host memory "
+            "(--cpu_subspace 1), which lowers the GPU memory per determinant."
+        ),
+    )
 
     async def run(
         self,
@@ -653,8 +682,8 @@ async def _run_sbd_inner(
     n_ranks = max(1, solver.adet_comm_size * solver.bdet_comm_size)
     dets_per_rank_proxy = (n_a / max(1, solver.adet_comm_size)) * (n_b / max(1, solver.bdet_comm_size))
     if dets is not None:
-        n_ranks = 1
-        dets_per_rank_proxy = float(len(dets[0]))
+        n_ranks = max(1, int(getattr(solver, "gdb_ranks", 1)))
+        dets_per_rank_proxy = float(len(dets[0])) / n_ranks
 
     t_prep0 = time.perf_counter()
     _prep_files(

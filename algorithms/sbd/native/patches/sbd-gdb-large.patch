@@ -1,0 +1,779 @@
+diff --git a/include/sbd/caop/basic/basis.h b/include/sbd/caop/basic/basis.h
+index 68c46e3..9b92507 100644
+--- a/include/sbd/caop/basic/basis.h
++++ b/include/sbd/caop/basic/basis.h
+@@ -209,6 +209,20 @@ namespace sbd {
+     }
+ 
+     // Step 6: MPI_Alltoallv (clen words per det).
++    {
++      // int counts and displacements below: refuse instead of overflowing
++      size_t n_send_w = config.size() * static_cast<size_t>(clen);
++      size_t n_recv_w = 0;
++      std::vector<size_t> recv_dets(mpi_size);
++      std::vector<size_t> send_dets(sendcounts.begin(), sendcounts.end());
++      MPI_Alltoall(send_dets.data(), 1, SBD_MPI_SIZE_T, recv_dets.data(), 1, SBD_MPI_SIZE_T, comm);
++      for (int r = 0; r < mpi_size; r++) n_recv_w += recv_dets[r] * static_cast<size_t>(clen);
++      size_t local_max = std::max(n_send_w, n_recv_w), global_max = 0;
++      MPI_Allreduce(&local_max, &global_max, 1, SBD_MPI_SIZE_T, MPI_MAX, comm);
++      if (global_max > static_cast<size_t>(std::numeric_limits<int>::max()))
++        throw std::overflow_error("redistribution_equal_bra_a: " + std::to_string(global_max)
++                                  + " words on one rank exceed the int range of MPI_Alltoallv");
++    }
+     std::vector<int> sendcounts_w(mpi_size), sdispls(mpi_size, 0);
+     for (int r = 0; r < mpi_size; r++) sendcounts_w[r] = sendcounts[r] * clen;
+     for (int r = 1; r < mpi_size; r++) sdispls[r] = sdispls[r-1] + sendcounts_w[r-1];
+diff --git a/include/sbd/chemistry/gdb/correlation_thrust.h b/include/sbd/chemistry/gdb/correlation_thrust.h
+index 52d5a03..a54d6e9 100644
+--- a/include/sbd/chemistry/gdb/correlation_thrust.h
++++ b/include/sbd/chemistry/gdb/correlation_thrust.h
+@@ -92,7 +92,7 @@ public:
+ 					this->correlation.OneDiffCorrelation(this->det + idet * this->D_size,
+ 											this->wb[idet], this->twk[jdet],
+ 											exidx.SinglesAdetCrAnSM[ja],
+-											exidx.SinglesAdetCrAnSM[ja + exidx.size_single_adet]);
++											exidx.SinglesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_single_adet]);
+ 				}
+ 			}
+ 		} // if there is same beta string
+@@ -142,9 +142,9 @@ public:
+ 					this->correlation.TwoDiffCorrelation(this->det + idet * this->D_size,
+ 											this->wb[idet], this->twk[jdet],
+ 											exidx.DoublesAdetCrAnSM[ja],
+-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet],
+-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 2],
+-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 3]);
++											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet],
++											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 2],
++											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 3]);
+ 				}
+ 			}
+ 		} // if there is same beta string
+@@ -195,7 +195,7 @@ public:
+ 					this->correlation.OneDiffCorrelation(this->det + idet * this->D_size,
+ 											this->wb[idet], this->twk[jdet],
+ 											exidx.SinglesBdetCrAnSM[jb],
+-											exidx.SinglesBdetCrAnSM[jb + exidx.size_single_bdet]);
++											exidx.SinglesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_single_bdet]);
+ 				}
+ 			}
+ 		} // if there is same beta string
+@@ -245,9 +245,9 @@ public:
+ 					this->correlation.TwoDiffCorrelation(this->det + idet * this->D_size,
+ 											this->wb[idet], this->twk[jdet],
+ 											exidx.DoublesBdetCrAnSM[jb],
+-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet],
+-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 2],
+-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 3]);
++											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet],
++											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 2],
++											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 3]);
+ 				}
+ 			}
+ 		} // if there is same beta string
+@@ -299,8 +299,8 @@ public:
+ 										this->wb[idet], this->twk[jdet],
+ 											exidx.SinglesAdetCrAnSM[ja],
+ 											exidx.SinglesBdetCrAnSM[k],
+-											exidx.SinglesAdetCrAnSM[ja + exidx.size_single_adet],
+-											exidx.SinglesBdetCrAnSM[k + exidx.size_single_bdet]);
++											exidx.SinglesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_single_adet],
++											exidx.SinglesBdetCrAnSM[(size_t)k + (size_t)exidx.size_single_bdet]);
+ 				}
+ 			}
+ 		}
+diff --git a/include/sbd/chemistry/gdb/helper_thrust.h b/include/sbd/chemistry/gdb/helper_thrust.h
+index d99ccb0..17ec6e1 100644
+--- a/include/sbd/chemistry/gdb/helper_thrust.h
++++ b/include/sbd/chemistry/gdb/helper_thrust.h
+@@ -470,20 +470,24 @@ void MpiSlide(const DetIndexMapThrust& send_map,
+ template <typename ElemT>
+ class MpiSlider {
+ protected:
+-    MPI_Request req_send;
+-    MPI_Request req_recv;
+-    MPI_Request req_send_map;
+-    MPI_Request req_recv_map;
++    // Data requests (several per buffer when a buffer exceeds the int count range).
++    std::vector<MPI_Request> req_data;
+     MPI_Request req_size_send;
+     MPI_Request req_size_recv;
+     std::vector<size_t> send_offset_buf;
+     std::vector<size_t> recv_offset_buf;
+     DetIndexMapThrust*  recv_map_ptr;
+     uint32_t*           recv_map_base_saved;
+-    bool have_req_send;
+-    bool have_req_recv;
+-    bool have_req_send_map;
+-    bool have_req_recv_map;
++    // Receive buffers and their capacities, recorded at ExchangeAsync*; the receives are posted
++    // in Sync() with the exact sizes from the offset packet, so that the pieces of a chunked
++    // transfer match the sender's pieces.
++    ElemT*              recv_ket_buf;
++    size_t              max_recv_ket;
++    uint32_t*           recv_map_buf;
++    size_t              max_recv_map;
++    int                 mpi_source;
++    int                 tag_base;
++    MPI_Comm            comm_saved;
+     size_t send_size;
+     size_t recv_size;
+     size_t send_size_map;
+@@ -499,14 +503,16 @@ public:
+         recv_offset_buf.resize(12, 0);
+         recv_map_ptr = nullptr;
+         recv_map_base_saved = nullptr;
+-        have_req_send = false;
+-        have_req_recv = false;
+-        have_req_send_map = false;
+-        have_req_recv_map = false;
++        recv_ket_buf = nullptr;
++        max_recv_ket = 0;
++        recv_map_buf = nullptr;
++        max_recv_map = 0;
++        mpi_source = 0;
++        tag_base = 0;
++        comm_saved = MPI_COMM_NULL;
+     }
+ 
+-    // Return the ket/map recv sizes recorded by the most recent ExchangeAsync call.
+-    // Valid after ExchangeAsync returns and before Sync() clears them.
++    // Return the ket/map recv sizes recorded by the most recent Sync call.
+     size_t get_recv_size()     const { return recv_size; }
+     size_t get_recv_size_map() const { return recv_size_map; }
+ 
+@@ -520,13 +526,13 @@ public:
+     // recv / recv_map_storage — both device_vectors, pre-allocated by the
+     //                    caller to global_max_ket_size / global_max_map_size
+     //                    respectively and kept at that size throughout the
+-    //                    task loop.  No resize is performed here; MPI_Irecv
++    //                    task loop.  No resize is performed here; the receive
+     //                    writes directly into the pre-allocated device memory.
+     //
+     // The caller is responsible for:
+     //   1. Before the first call: resize both recv buffers to the global max
+     //      (MPI_Allreduce MAX of local sizes), then cudaDeviceSynchronize()
+-    //      so the fill kernels complete before MPI_Irecv fires.
++    //      so the fill kernels complete before the receive fires.
+     //   2. After Sync() returns true: update the tracked ket/map sizes via
+     //      get_recv_size() / get_recv_size_map(), then swap active/recv buffers.
+     void ExchangeAsync(const thrust::device_vector<ElemT> &send,
+@@ -541,74 +547,14 @@ public:
+                 MPI_Comm comm,
+                 int id)
+     {
+-        int mpi_rank;
+-        MPI_Comm_rank(comm,&mpi_rank);
+-        int mpi_size;
+-        MPI_Comm_size(comm,&mpi_size);
+-        int mpi_dest   = (mpi_size+mpi_rank+slide) % mpi_size;
+-        int mpi_source = (mpi_size+mpi_rank-slide) % mpi_size;
+-
+-        // Build the 12-element offset packet to send:
+-        //   [0]  = send_ket_size  (actual ket elements, not global_max)
+-        //   [1]  = send_map_size  (actual map elements, not global_max)
+-        //   [2..9] = recv_map field byte-offsets relative to send_map_storage base
+-        //   [10] = size_adet, [11] = size_bdet
+-        // send_offset_buf is a member so its lifetime extends through Sync().
+-        send_offset_buf[0] = send_ket_size;
+-        send_offset_buf[1] = send_map_size;
+-        {
+-            const uint32_t* send_base = thrust::raw_pointer_cast(send_map_storage.data());
+-            send_offset_buf[2] = (size_t)(send_map.AdetToDetOffset - send_base);
+-            send_offset_buf[3] = (size_t)(send_map.BdetToDetOffset - send_base);
+-            send_offset_buf[4] = (size_t)(send_map.AdetIndex - send_base);
+-            send_offset_buf[5] = (size_t)(send_map.BdetIndex - send_base);
+-            send_offset_buf[6] = (size_t)(send_map.AdetToBdetSM - send_base);
+-            send_offset_buf[7] = (size_t)(send_map.AdetToDetSM - send_base);
+-            send_offset_buf[8] = (size_t)(send_map.BdetToAdetSM - send_base);
+-            send_offset_buf[9] = (size_t)(send_map.BdetToDetSM - send_base);
+-        }
+-        send_offset_buf[10] = (size_t)send_map.size_adet;
+-        send_offset_buf[11] = (size_t)send_map.size_bdet;
+-
+-        // Post offset send and recv non-blocking.  The Waitall is deferred to
+-        // Sync() so ExchangeAsync returns immediately without stalling on the
+-        // ring-sender having called ExchangeAsync itself.
+-        MPI_Isend(send_offset_buf.data(),12,SBD_MPI_SIZE_T,mpi_dest,id*4,comm,&req_size_send);
+-        MPI_Irecv(recv_offset_buf.data(),12,SBD_MPI_SIZE_T,mpi_source,id*4,comm,&req_size_recv);
+-        // No MPI_Waitall here — Sync() will wait for the offset and then set
+-        // recv_size, recv_size_map, and recv_map field pointers.
+-
+-        send_size     = send_ket_size;
+-        send_size_map = send_map_size;
+-        // recv_size and recv_size_map are unknown until Sync() reads recv_offset_buf.
+-
+-        // Post large ket and map sends/recvs.
+-        // MPI_Irecv count uses recv.size() / recv_map_storage.size() (= global_max),
+-        // which is always >= the actual recv_size the sender will send.  MPI allows
+-        // receive count >= send count; only the sent elements are written.
+-        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
+-        have_req_send = (send_size != 0);
+-        if (have_req_send) {
+-            MPI_Isend((ElemT*)thrust::raw_pointer_cast(send.data()),send_size,DataT,mpi_dest,id*4+2,comm,&req_send);
+-        }
+-        size_t max_recv_ket = recv.size();
+-        have_req_recv = (max_recv_ket != 0);
+-        if (have_req_recv) {
+-            MPI_Irecv((ElemT*)thrust::raw_pointer_cast(recv.data()),max_recv_ket,DataT,mpi_source,id*4+2,comm,&req_recv);
+-        }
+-
+-        have_req_send_map = (send_size_map != 0);
+-        if (have_req_send_map) {
+-            MPI_Isend((uint32_t*)thrust::raw_pointer_cast(send_map_storage.data()),send_size_map,MPI_UINT32_T,mpi_dest,id*4+3,comm,&req_send_map);
+-        }
+-        size_t max_recv_map = recv_map_storage.size();
+-        have_req_recv_map = (max_recv_map != 0);
+-        if (have_req_recv_map) {
+-            MPI_Irecv((uint32_t*)thrust::raw_pointer_cast(recv_map_storage.data()),max_recv_map,MPI_UINT32_T,mpi_source,id*4+3,comm,&req_recv_map);
+-        }
+-
+-        // Save recv_map pointer and base address so Sync() can set up the field
+-        // pointers after the offset message arrives with the actual offsets.
++        PostSends((const ElemT*)thrust::raw_pointer_cast(send.data()), send_ket_size,
++                  send_map, thrust::raw_pointer_cast(send_map_storage.data()),
++                  thrust::raw_pointer_cast(send_map_storage.data()), send_map_size,
++                  slide, comm, id);
++        recv_ket_buf = (ElemT*)thrust::raw_pointer_cast(recv.data());
++        max_recv_ket = recv.size();
++        recv_map_buf = (uint32_t*)thrust::raw_pointer_cast(recv_map_storage.data());
++        max_recv_map = recv_map_storage.size();
+         recv_map_ptr        = &recv_map;
+         recv_map_base_saved = thrust::raw_pointer_cast(recv_map_storage.data());
+     }
+@@ -632,80 +578,48 @@ public:
+                 const ElemT*             h_send,
+                 size_t                   send_ket_size,
+                 ElemT*                   h_recv,
+-                size_t                   max_recv_ket,
++                size_t                   max_recv_ket_in,
+                 const DetIndexMapThrust& send_map,
+                 const uint32_t*          send_gpu_base,
+                 const uint32_t*          h_send_map,
+                 size_t                   send_map_size,
+                 DetIndexMapThrust&       recv_map,
+                 uint32_t*                h_recv_map,
+-                size_t                   max_recv_map,
++                size_t                   max_recv_map_in,
+                 uint32_t*                recv_map_gpu_base,
+                 int slide,
+                 MPI_Comm comm,
+                 int id)
+     {
+-        int mpi_rank; MPI_Comm_rank(comm, &mpi_rank);
+-        int mpi_size; MPI_Comm_size(comm, &mpi_size);
+-        int mpi_dest   = (mpi_size + mpi_rank + slide) % mpi_size;
+-        int mpi_source = (mpi_size + mpi_rank - slide) % mpi_size;
+-
+-        // Offset packet encoding — identical to ExchangeAsync, using the GPU
+-        // base pointer for field-offset arithmetic (layout is the same).
+-        send_offset_buf[0]  = send_ket_size;
+-        send_offset_buf[1]  = send_map_size;
+-        send_offset_buf[2]  = (size_t)(send_map.AdetToDetOffset - send_gpu_base);
+-        send_offset_buf[3]  = (size_t)(send_map.BdetToDetOffset - send_gpu_base);
+-        send_offset_buf[4]  = (size_t)(send_map.AdetIndex       - send_gpu_base);
+-        send_offset_buf[5]  = (size_t)(send_map.BdetIndex       - send_gpu_base);
+-        send_offset_buf[6]  = (size_t)(send_map.AdetToBdetSM    - send_gpu_base);
+-        send_offset_buf[7]  = (size_t)(send_map.AdetToDetSM     - send_gpu_base);
+-        send_offset_buf[8]  = (size_t)(send_map.BdetToAdetSM    - send_gpu_base);
+-        send_offset_buf[9]  = (size_t)(send_map.BdetToDetSM     - send_gpu_base);
+-        send_offset_buf[10] = (size_t)send_map.size_adet;
+-        send_offset_buf[11] = (size_t)send_map.size_bdet;
+-
+-        MPI_Isend(send_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_dest,   id*4, comm, &req_size_send);
+-        MPI_Irecv(recv_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_source, id*4, comm, &req_size_recv);
+-
+-        send_size     = send_ket_size;
+-        send_size_map = send_map_size;
+-
+-        // Data send/recv via host pointers — NIC reads/writes CPU DRAM only.
+-        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
+-        have_req_send = (send_size != 0);
+-        if (have_req_send)
+-            MPI_Isend(const_cast<ElemT*>(h_send), static_cast<int>(send_size),
+-                      DataT, mpi_dest, id*4+2, comm, &req_send);
+-        have_req_recv = (max_recv_ket != 0);
+-        if (have_req_recv)
+-            MPI_Irecv(h_recv, static_cast<int>(max_recv_ket),
+-                      DataT, mpi_source, id*4+2, comm, &req_recv);
+-
+-        have_req_send_map = (send_size_map != 0);
+-        if (have_req_send_map)
+-            MPI_Isend(const_cast<uint32_t*>(h_send_map), static_cast<int>(send_size_map),
+-                      MPI_UINT32_T, mpi_dest, id*4+3, comm, &req_send_map);
+-        have_req_recv_map = (max_recv_map != 0);
+-        if (have_req_recv_map)
+-            MPI_Irecv(h_recv_map, static_cast<int>(max_recv_map),
+-                      MPI_UINT32_T, mpi_source, id*4+3, comm, &req_recv_map);
+-
++        PostSends(h_send, send_ket_size, send_map, send_gpu_base, h_send_map, send_map_size,
++                  slide, comm, id);
++        recv_ket_buf = h_recv;
++        max_recv_ket = max_recv_ket_in;
++        recv_map_buf = h_recv_map;
++        max_recv_map = max_recv_map_in;
+         recv_map_ptr        = &recv_map;
+         recv_map_base_saved = recv_map_gpu_base;
+     }
+ 
+     bool Sync(void)
+     {
+-        // Wait for the offset message from the ring-sender.  Previously this
+-        // Waitall was inside ExchangeAsync, blocking before GPU kernels started.
+-        // Moving it here overlaps the offset handshake with GPU kernel execution.
++        // Wait for the offset message from the ring-sender, then receive exactly
++        // the announced number of ket and map elements.
+         {
+             MPI_Status st;
+             MPI_Wait(&req_size_recv, &st);
+         }
+         recv_size     = recv_offset_buf[0];
+         recv_size_map = recv_offset_buf[1];
++        if (recv_size > max_recv_ket || recv_size_map > max_recv_map)
++            throw std::length_error("GDB MpiSlider: incoming ket/map (" + std::to_string(recv_size)
++                                    + "/" + std::to_string(recv_size_map)
++                                    + ") exceeds the receive buffers ("
++                                    + std::to_string(max_recv_ket) + "/"
++                                    + std::to_string(max_recv_map) + ")");
++        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
++        MpiIrecvChunked(recv_ket_buf, recv_size, DataT, mpi_source, tag_base + 2, comm_saved, req_data);
++        MpiIrecvChunked(recv_map_buf, recv_size_map, MPI_UINT32_T, mpi_source, tag_base + 3, comm_saved, req_data);
+ 
+         // Set up recv_map field pointers from the received offsets.
+         if (recv_map_ptr) {
+@@ -724,26 +638,7 @@ public:
+             recv_map_base_saved = nullptr;
+         }
+ 
+-        if (have_req_send) {
+-            MPI_Status st;
+-            MPI_Wait(&req_send, &st);
+-            have_req_send = false;
+-        }
+-        if (have_req_recv) {
+-            MPI_Status st;
+-            MPI_Wait(&req_recv, &st);
+-            have_req_recv = false;
+-        }
+-        if (have_req_send_map) {
+-            MPI_Status st;
+-            MPI_Wait(&req_send_map, &st);
+-            have_req_send_map = false;
+-        }
+-        if (have_req_recv_map) {
+-            MPI_Status st;
+-            MPI_Wait(&req_recv_map, &st);
+-            have_req_recv_map = false;
+-        }
++        MpiWaitallChunked(req_data);
+         // Wait for offset send last — send_offset_buf must stay alive until here.
+         {
+             MPI_Status st;
+@@ -756,6 +651,49 @@ public:
+         // get_recv_size_map() calls after Sync() returns.
+         return (recv_size > 0);
+     }
++
++protected:
++    // Offset packet and data sends shared by both variants.
++    //   [0]  = send_ket_size  (actual ket elements, not global_max)
++    //   [1]  = send_map_size  (actual map elements, not global_max)
++    //   [2..9] = map field offsets relative to the map storage base
++    //   [10] = size_adet, [11] = size_bdet
++    // send_offset_buf is a member so its lifetime extends through Sync().
++    void PostSends(const ElemT* send_ket, size_t send_ket_size,
++                   const DetIndexMapThrust& send_map, const uint32_t* send_base,
++                   const uint32_t* send_map_data, size_t send_map_size,
++                   int slide, MPI_Comm comm, int id)
++    {
++        int mpi_rank; MPI_Comm_rank(comm, &mpi_rank);
++        int mpi_size; MPI_Comm_size(comm, &mpi_size);
++        int mpi_dest = (mpi_size + mpi_rank + slide) % mpi_size;
++        mpi_source   = (mpi_size + mpi_rank - slide) % mpi_size;
++        tag_base     = id * 4;
++        comm_saved   = comm;
++
++        send_offset_buf[0]  = send_ket_size;
++        send_offset_buf[1]  = send_map_size;
++        send_offset_buf[2]  = (size_t)(send_map.AdetToDetOffset - send_base);
++        send_offset_buf[3]  = (size_t)(send_map.BdetToDetOffset - send_base);
++        send_offset_buf[4]  = (size_t)(send_map.AdetIndex       - send_base);
++        send_offset_buf[5]  = (size_t)(send_map.BdetIndex       - send_base);
++        send_offset_buf[6]  = (size_t)(send_map.AdetToBdetSM    - send_base);
++        send_offset_buf[7]  = (size_t)(send_map.AdetToDetSM     - send_base);
++        send_offset_buf[8]  = (size_t)(send_map.BdetToAdetSM    - send_base);
++        send_offset_buf[9]  = (size_t)(send_map.BdetToDetSM     - send_base);
++        send_offset_buf[10] = (size_t)send_map.size_adet;
++        send_offset_buf[11] = (size_t)send_map.size_bdet;
++
++        MPI_Isend(send_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_dest,   tag_base, comm, &req_size_send);
++        MPI_Irecv(recv_offset_buf.data(), 12, SBD_MPI_SIZE_T, mpi_source, tag_base, comm, &req_size_recv);
++
++        send_size     = send_ket_size;
++        send_size_map = send_map_size;
++
++        MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
++        MpiIsendChunked(send_ket, send_size, DataT, mpi_dest, tag_base + 2, comm, req_data);
++        MpiIsendChunked(send_map_data, send_size_map, MPI_UINT32_T, mpi_dest, tag_base + 3, comm, req_data);
++    }
+ };
+ 
+ 
+diff --git a/include/sbd/chemistry/gdb/mult_thrust.h b/include/sbd/chemistry/gdb/mult_thrust.h
+index 2fecf20..0a3f2e9 100644
+--- a/include/sbd/chemistry/gdb/mult_thrust.h
++++ b/include/sbd/chemistry/gdb/mult_thrust.h
+@@ -232,12 +232,15 @@ void MultGDBThrust<ElemT>::Init(
+     }
+ 
+     // copyin dets — stage into contiguous CPU buffer, then one GPU upload
+-    const int D_size = this->D_size_;
+-    const int n_dets = (int)dets_in.size();
++    const size_t D_size = this->D_size_;
++    const size_t n_dets = dets_in.size();
++    if (n_dets > UINT32_MAX)
++        throw std::overflow_error("GDB Thrust: " + std::to_string(n_dets)
++                                  + " determinants on one rank exceed the uint32_t index range");
+     dets_.resize(D_size * n_dets);
+     {
+         std::vector<size_t> flat(D_size * n_dets);
+-        for (int i = 0; i < n_dets; i++)
++        for (size_t i = 0; i < n_dets; i++)
+             std::copy_n(dets_in[i].data(), D_size, flat.data() + i * D_size);
+         thrust::copy_n(flat.begin(), flat.size(), dets_.begin());
+     }
+@@ -366,7 +369,7 @@ public:
+ 					uint32_t jdet = tidxmap.BdetToDetSM[idxa];
+ 					ElemT eij = this->OneExcite(this->det + idet * this->D_size,
+ 											exidx.SinglesAdetCrAnSM[ja],
+-											exidx.SinglesAdetCrAnSM[ja + exidx.size_single_adet]);
++											exidx.SinglesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_single_adet]);
+ 					thread_sum += eij * this->twk[jdet];
+ 				}
+ 			}
+@@ -427,9 +430,9 @@ public:
+ 					uint32_t jdet = tidxmap.BdetToDetSM[idxa];
+ 					ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
+ 											exidx.DoublesAdetCrAnSM[ja],
+-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet],
+-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 2],
+-											exidx.DoublesAdetCrAnSM[ja + exidx.size_double_adet * 3]);
++											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet],
++											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 2],
++											exidx.DoublesAdetCrAnSM[(size_t)ja + (size_t)exidx.size_double_adet * 3]);
+ 					thread_sum += eij * this->twk[jdet];
+ 				}
+ 			}
+@@ -493,7 +496,7 @@ public:
+ 					uint32_t jdet = tidxmap.AdetToDetSM[idxb];
+ 					ElemT eij = this->OneExcite(this->det + idet * this->D_size,
+ 											exidx.SinglesBdetCrAnSM[jb],
+-											exidx.SinglesBdetCrAnSM[jb + exidx.size_single_bdet]);
++											exidx.SinglesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_single_bdet]);
+ 					thread_sum += eij * this->twk[jdet];
+ 				}
+ 			}
+@@ -554,9 +557,9 @@ public:
+ 					uint32_t jdet = tidxmap.AdetToDetSM[idxb];
+ 					ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
+ 											exidx.DoublesBdetCrAnSM[jb],
+-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet],
+-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 2],
+-											exidx.DoublesBdetCrAnSM[jb + exidx.size_double_bdet * 3]);
++											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet],
++											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 2],
++											exidx.DoublesBdetCrAnSM[(size_t)jb + (size_t)exidx.size_double_bdet * 3]);
+ 					thread_sum += eij * this->twk[jdet];
+ 				}
+ 			}
+@@ -691,8 +694,8 @@ public:
+ 						ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
+ 						                    exidx.SinglesAdetCrAnSM[my_ja],
+ 						                    exidx.SinglesBdetCrAnSM[my_k],
+-						                    exidx.SinglesAdetCrAnSM[my_ja + exidx.size_single_adet],
+-						                    exidx.SinglesBdetCrAnSM[my_k + exidx.size_single_bdet]);
++						                    exidx.SinglesAdetCrAnSM[(size_t)my_ja + (size_t)exidx.size_single_adet],
++						                    exidx.SinglesBdetCrAnSM[(size_t)my_k + (size_t)exidx.size_single_bdet]);
+ 						thread_sum += eij * this->twk[jdet];
+ 					}
+ 					// No __syncwarp between dispatch and compact: each lane reads/writes
+@@ -721,8 +724,8 @@ public:
+ 				ElemT eij = this->TwoExciteFast(this->detsum + idet * this->D_size,
+ 				                    exidx.SinglesAdetCrAnSM[my_ja],
+ 				                    exidx.SinglesBdetCrAnSM[my_k],
+-				                    exidx.SinglesAdetCrAnSM[my_ja + exidx.size_single_adet],
+-				                    exidx.SinglesBdetCrAnSM[my_k + exidx.size_single_bdet]);
++				                    exidx.SinglesAdetCrAnSM[(size_t)my_ja + (size_t)exidx.size_single_adet],
++				                    exidx.SinglesBdetCrAnSM[(size_t)my_k + (size_t)exidx.size_single_bdet]);
+ 				thread_sum += eij * this->twk[jdet];
+ 			}
+ 		}
+diff --git a/include/sbd/framework/mpi_utility.h b/include/sbd/framework/mpi_utility.h
+index 7979e38..75fdeed 100644
+--- a/include/sbd/framework/mpi_utility.h
++++ b/include/sbd/framework/mpi_utility.h
+@@ -9,9 +9,11 @@
+ 
+ #include "sbd/framework/type_def.h"
+ 
++#include <algorithm>
+ #include <type_traits>
+ #include <limits>
+ #include <stdexcept>
++#include <string>
+ #include <vector>
+ 
+ #include "mpi.h"
+@@ -19,6 +21,51 @@
+ 
+ namespace sbd {
+ 
++  /**
++     Point-to-point transfers longer than INT_MAX elements. The buffer goes in pieces of at most
++     MpiChunkElements() elements, all with the same tag; MPI keeps the order of messages between two
++     processes with equal tag and communicator, so the pieces land in place. Both sides must use the
++     same element count (the sizes are exchanged first by every caller).
++  */
++  inline size_t MpiChunkElements() { return static_cast<size_t>(1) << 30; }
++
++  inline void MpiIsendChunked(const void * buf, size_t count, MPI_Datatype type,
++                              int dest, int tag, MPI_Comm comm,
++                              std::vector<MPI_Request> & reqs) {
++    int type_size; MPI_Type_size(type,&type_size);
++    const char * p = static_cast<const char *>(buf);
++    const size_t chunk = MpiChunkElements();
++    for(size_t done = 0; done < count; done += chunk) {
++      const size_t n = std::min(chunk, count - done);
++      MPI_Request req;
++      MPI_Isend(p + done * static_cast<size_t>(type_size), static_cast<int>(n), type,
++                dest, tag, comm, &req);
++      reqs.push_back(req);
++    }
++  }
++
++  inline void MpiIrecvChunked(void * buf, size_t count, MPI_Datatype type,
++                              int source, int tag, MPI_Comm comm,
++                              std::vector<MPI_Request> & reqs) {
++    int type_size; MPI_Type_size(type,&type_size);
++    char * p = static_cast<char *>(buf);
++    const size_t chunk = MpiChunkElements();
++    for(size_t done = 0; done < count; done += chunk) {
++      const size_t n = std::min(chunk, count - done);
++      MPI_Request req;
++      MPI_Irecv(p + done * static_cast<size_t>(type_size), static_cast<int>(n), type,
++                source, tag, comm, &req);
++      reqs.push_back(req);
++    }
++  }
++
++  inline void MpiWaitallChunked(std::vector<MPI_Request> & reqs) {
++    if( !reqs.empty() ) {
++      MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
++    }
++    reqs.clear();
++  }
++
+   void get_mpi_range(int mpi_size, int mpi_rank, size_t & i_begin, size_t & i_end)
+   {
+     size_t i_all = i_end - i_begin;
+@@ -353,24 +400,12 @@ namespace sbd {
+     size_t send_size = size_send[0];
+     size_t recv_size = size_recv[0];
+     B.resize(recv_size);
+-    std::vector<MPI_Request> req_data(2);
+-    std::vector<MPI_Status> sta_data(2);
++    std::vector<MPI_Request> req_data;
+ 
+     MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
+-    if( send_size != 0 ) {
+-      MPI_Isend(A.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
+-    }
+-    if( recv_size != 0 ) {
+-      MPI_Irecv(B.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
+-    }
+-
+-    if( send_size != 0 && recv_size != 0 ) {
+-      MPI_Waitall(2,req_data.data(),sta_data.data());
+-    } else if ( send_size != 0 && recv_size == 0 ) {
+-      MPI_Waitall(1,&req_data[0],&sta_data[0]);
+-    } else if ( send_size == 0 && recv_size != 0 ) {
+-      MPI_Waitall(1,&req_data[1],&sta_data[1]);
+-    }
++    MpiIsendChunked(A.data(),send_size,DataT,mpi_dest,1,comm,req_data);
++    MpiIrecvChunked(B.data(),recv_size,DataT,mpi_source,1,comm,req_data);
++    MpiWaitallChunked(req_data);
+ 
+   }
+ 
+@@ -405,8 +440,7 @@ namespace sbd {
+     size_t total_send_size = size_send[0]*size_send[1];
+     size_t total_recv_size = size_recv[0]*size_recv[1];
+ 
+-    std::vector<MPI_Request> req_data(2);
+-    std::vector<MPI_Status> sta_data(2);
++    std::vector<MPI_Request> req_data;
+ 
+     scratch_send.resize(total_send_size);
+     scratch_recv.resize(total_recv_size);
+@@ -420,12 +454,8 @@ namespace sbd {
+       }
+     }
+ 
+-    if( total_send_size != 0 ) {
+-      MPI_Isend(scratch_send.data(),total_send_size,SBD_MPI_SIZE_T,mpi_dest,1,comm,&req_data[0]);
+-    }
+-    if( total_recv_size != 0 ) {
+-      MPI_Irecv(scratch_recv.data(),total_recv_size,SBD_MPI_SIZE_T,mpi_source,1,comm,&req_data[1]);
+-    }
++    MpiIsendChunked(scratch_send.data(),total_send_size,SBD_MPI_SIZE_T,mpi_dest,1,comm,req_data);
++    MpiIrecvChunked(scratch_recv.data(),total_recv_size,SBD_MPI_SIZE_T,mpi_source,1,comm,req_data);
+ 
+     // B.resize placed here — after pack (A safe) and Isend/Irecv (in flight),
+     // so construction of new vector rows overlaps with the MPI transfer.
+@@ -439,13 +469,7 @@ namespace sbd {
+       B.resize(0);
+     }
+ 
+-    if( total_send_size != 0 && total_recv_size != 0 ) {
+-      MPI_Waitall(2,req_data.data(),sta_data.data());
+-    } else if ( total_send_size != 0 && total_recv_size == 0 ) {
+-      MPI_Waitall(1,&req_data[0],&sta_data[0]);
+-    } else if ( total_send_size == 0 && total_recv_size != 0 ) {
+-      MPI_Waitall(1,&req_data[1],&sta_data[1]);
+-    }
++    MpiWaitallChunked(req_data);
+ 
+     for(size_t n=0; n < size_recv[0]; n++) {
+       for(size_t k=0; k < size_recv[1]; k++) {
+@@ -484,24 +508,12 @@ namespace sbd {
+     size_t send_size = size_send[0];
+     size_t recv_size = size_recv[0];
+     B.resize(recv_size);
+-    std::vector<MPI_Request> req_data(2);
+-    std::vector<MPI_Status> sta_data(2);
++    std::vector<MPI_Request> req_data;
+     
+     MPI_Datatype DataT = SBD_MPI_SIZE_T;
+-    if( send_size != 0 ) {
+-      MPI_Isend(A.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
+-    }
+-    if( recv_size != 0 ) {
+-      MPI_Irecv(B.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
+-    }
+-    
+-    if( send_size != 0 && recv_size != 0 ) {
+-      MPI_Waitall(2,req_data.data(),sta_data.data());
+-    } else if ( send_size != 0 && recv_size == 0 ) {
+-      MPI_Waitall(1,&req_data[0],&sta_data[0]);
+-    } else if ( send_size == 0 && recv_size != 0 ) {
+-      MPI_Waitall(1,&req_data[1],&sta_data[1]);
+-    }
++    MpiIsendChunked(A.data(),send_size,DataT,mpi_dest,1,comm,req_data);
++    MpiIrecvChunked(B.data(),recv_size,DataT,mpi_source,1,comm,req_data);
++    MpiWaitallChunked(req_data);
+   }
+ 
+ // v5: use MPI_IN_PLACE to eliminate the 200 MB heap allocation that the prior
+diff --git a/include/sbd/framework/mpi_utility_thrust.h b/include/sbd/framework/mpi_utility_thrust.h
+index ece2251..017f6a7 100644
+--- a/include/sbd/framework/mpi_utility_thrust.h
++++ b/include/sbd/framework/mpi_utility_thrust.h
+@@ -95,8 +95,7 @@ void _MpiSlide(const ElemT* A,
+     size_t send_size = size_send[0];
+     size_t recv_size = size_recv[0];
+     B.resize(recv_size);
+-    std::vector<MPI_Request> req_data(2);
+-    std::vector<MPI_Status> sta_data(2);
++    std::vector<MPI_Request> req_data;
+ 
+     MPI_Datatype DataT = GetMpiType<ElemT>::MpiT;
+ #ifdef SBD_NON_CUDA_AWARE_MPI
+@@ -104,34 +103,28 @@ void _MpiSlide(const ElemT* A,
+     if (send_size != 0) {
+         cudaMemcpy(h_send.data(), A, send_size * sizeof(ElemT), cudaMemcpyDefault);
+     }
+-    if( send_size != 0 ) {
++    {
+         SBD_NVTX_RANGE_COLOR("MPI_Isend", 0);
+-        MPI_Isend(h_send.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
++        MpiIsendChunked(h_send.data(),send_size,DataT,mpi_dest,1,comm,req_data);
+     }
+-    if( recv_size != 0 ) {
++    {
+         SBD_NVTX_RANGE_COLOR("MPI_Irecv", 0);
+-        MPI_Irecv(h_recv.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
++        MpiIrecvChunked(h_recv.data(),recv_size,DataT,mpi_source,1,comm,req_data);
+     }
+ #else
+-    if( send_size != 0 ) {
++    {
+         SBD_NVTX_RANGE_COLOR("MPI_Isend", 0);
+-        MPI_Isend(A,send_size,DataT,mpi_dest,1,comm,&req_data[0]);
++        MpiIsendChunked(A,send_size,DataT,mpi_dest,1,comm,req_data);
+     }
+-    if( recv_size != 0 ) {
++    {
+         SBD_NVTX_RANGE_COLOR("MPI_Irecv", 0);
+-        MPI_Irecv((ElemT*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
++        MpiIrecvChunked((ElemT*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,req_data);
+     }
+ #endif
+ 
+-    if( send_size != 0 && recv_size != 0 ) {
+-        SBD_NVTX_RANGE_COLOR("MPI_Waitall", 0);
+-        MPI_Waitall(2,req_data.data(),sta_data.data());
+-    } else if ( send_size != 0 && recv_size == 0 ) {
+-        SBD_NVTX_RANGE_COLOR("MPI_Waitall", 0);
+-        MPI_Waitall(1,&req_data[0],&sta_data[0]);
+-    } else if ( send_size == 0 && recv_size != 0 ) {
++    {
+         SBD_NVTX_RANGE_COLOR("MPI_Waitall", 0);
+-        MPI_Waitall(1,&req_data[1],&sta_data[1]);
++        MpiWaitallChunked(req_data);
+     }
+ #ifdef SBD_NON_CUDA_AWARE_MPI
+     if (recv_size != 0) {
+@@ -185,8 +178,7 @@ void MpiSlide(const thrust::device_vector<size_t> & A,
+     size_t send_size = size_send[0];
+     size_t recv_size = size_recv[0];
+     B.resize(recv_size);
+-    std::vector<MPI_Request> req_data(2);
+-    std::vector<MPI_Status> sta_data(2);
++    std::vector<MPI_Request> req_data;
+ 
+     MPI_Datatype DataT = SBD_MPI_SIZE_T;
+ #ifdef SBD_NON_CUDA_AWARE_MPI
+@@ -194,28 +186,14 @@ void MpiSlide(const thrust::device_vector<size_t> & A,
+     if (send_size != 0) {
+         thrust::copy(A.begin(), A.end(), h_send.begin());
+     }
+-    if( send_size != 0 ) {
+-        MPI_Isend(h_send.data(),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
+-    }
+-    if( recv_size != 0 ) {
+-        MPI_Irecv(h_recv.data(),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
+-    }
++    MpiIsendChunked(h_send.data(),send_size,DataT,mpi_dest,1,comm,req_data);
++    MpiIrecvChunked(h_recv.data(),recv_size,DataT,mpi_source,1,comm,req_data);
+ #else
+-    if( send_size != 0 ) {
+-        MPI_Isend((size_t*)thrust::raw_pointer_cast(A.data()),send_size,DataT,mpi_dest,1,comm,&req_data[0]);
+-    }
+-    if( recv_size != 0 ) {
+-        MPI_Irecv((size_t*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,&req_data[1]);
+-    }
++    MpiIsendChunked((size_t*)thrust::raw_pointer_cast(A.data()),send_size,DataT,mpi_dest,1,comm,req_data);
++    MpiIrecvChunked((size_t*)thrust::raw_pointer_cast(B.data()),recv_size,DataT,mpi_source,1,comm,req_data);
+ #endif
+ 
+-    if( send_size != 0 && recv_size != 0 ) {
+-        MPI_Waitall(2,req_data.data(),sta_data.data());
+-    } else if ( send_size != 0 && recv_size == 0 ) {
+-        MPI_Waitall(1,&req_data[0],&sta_data[0]);
+-    } else if ( send_size == 0 && recv_size != 0 ) {
+-        MPI_Waitall(1,&req_data[1],&sta_data[1]);
+-    }
++    MpiWaitallChunked(req_data);
+ #ifdef SBD_NON_CUDA_AWARE_MPI
+     if (recv_size != 0) {
+         thrust::copy(h_recv.begin(), h_recv.end(), B.begin());

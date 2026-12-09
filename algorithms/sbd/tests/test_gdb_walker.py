@@ -57,9 +57,10 @@ def _projected(h1, g, a, b):
 class _FakeGdbSolver:
     basis = "gdb"
 
-    def __init__(self, root_dir):
+    def __init__(self, root_dir, ranks=1):
         self.root_dir = str(root_dir)
         self.calls = []
+        self.ranks = ranks
 
     async def run(self, ci_strings, one_body_tensor, two_body_tensor, norb, nelec, dets=None, **kw):
         assert dets is not None
@@ -68,7 +69,12 @@ class _FakeGdbSolver:
         e, vec, full = _projected(one_body_tensor, two_body_tensor, a, b)
         job = os.path.join(self.root_dir, f"job_{len(self.calls):03d}")
         os.makedirs(job)
-        gb.write_wf(os.path.join(job, "wf000000.bin"), a, b, vec, norb)
+        # one file per rank, as sbd::SaveWavefunction writes them (contiguous pieces here)
+        cuts = np.linspace(0, a.size, self.ranks + 1).astype(int)
+        wfs = [os.path.join(job, f"wf{r:06d}.bin") for r in range(self.ranks)]
+        for r, path in enumerate(wfs):
+            sl = slice(cuts[r], cuts[r + 1])
+            gb.write_wf(path, a[sl], b[sl], vec[sl], norb)
         open(os.path.join(job, "dets.bin"), "wb").close()
         dm1a, dm1b = fci.direct_spin1.make_rdm1s(full, norb, nelec)
         s2 = fci.spin_op.spin_square0(full, norb, nelec)[0]
@@ -76,7 +82,7 @@ class _FakeGdbSolver:
         return solver_job.SBDResult(
             energy=float(e), orbital_occupancies=(np.diag(dm1a).copy(), np.diag(dm1b).copy()),
             carryover_bitstrings=np.zeros((0, norb), bool), gdb_dim=int(a.size), spin_square=float(s2),
-            gdb_wf_path=os.path.join(job, "wf000000.bin"))
+            gdb_wf_path=wfs[0], gdb_wf_paths=tuple(wfs) if self.ranks > 1 else None)
 
 
 class _FakeTpbSolver:
@@ -118,10 +124,10 @@ def run(monkeypatch, tmp_path):
         monkeypatch.setattr(sqd, name, getattr(sqd, name).fn)
     solvers = {}
 
-    def _run(n_steps, *, gdb=True, gdb_carry=None, sqd_dim=64, seed=11, tag="a", trial=0):
+    def _run(n_steps, *, gdb=True, gdb_carry=None, sqd_dim=64, seed=11, tag="a", trial=0, ranks=1):
         root = tmp_path / tag
         root.mkdir(exist_ok=True)
-        solver = _FakeGdbSolver(root) if gdb else _FakeTpbSolver(root)
+        solver = _FakeGdbSolver(root, ranks) if gdb else _FakeTpbSolver(root)
         solvers[tag] = solver
         monkeypatch.setattr(sqd.SBDSolverJob, "load", staticmethod(lambda name: solver))
         if gdb:
@@ -172,6 +178,17 @@ def test_trim_steps_carry_determinants(run, monkeypatch, fock):
     for job in sorted(p for p in os.listdir(root) if p.startswith("job_")):
         assert not os.path.exists(root / job / "wf000000.bin")
         assert not os.path.exists(root / job / "dets.bin")
+
+
+def test_vector_split_over_ranks_gives_the_same_steps(run, monkeypatch):
+    monkeypatch.setenv("GDB_FOCK", "det")
+    monkeypatch.setenv("GDB_NEW_STRINGS", "4")
+    e1, d1, _, _, _ = run(3, sqd_dim=100, tag="r1")
+    e3, d3, _, _, root = run(3, sqd_dim=100, tag="r3", ranks=3)
+    assert d3 == d1
+    assert np.allclose(e3, e1, atol=1e-10)
+    for job in sorted(p for p in os.listdir(root) if p.startswith("job_")):
+        assert not [f for f in os.listdir(root / job) if f.startswith("wf") or f == "dets.bin"]
 
 
 @pytest.mark.parametrize("fock", ["none", "det"])

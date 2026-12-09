@@ -140,6 +140,16 @@ def _parse_args() -> argparse.Namespace:
         help="Solver basis: tpb (alpha x beta string product, default) or gdb (determinant list, "
              "RHF only; set SBD_BASIS=gdb for the flow too).",
     )
+    parser.add_argument(
+        "--gdb-ranks", type=int,
+        help="basis gdb: number of solver processes (--b_comm_size; the executable must start "
+             "this many MPI ranks). Default 1.",
+    )
+    parser.add_argument(
+        "--cpu-subspace", type=int, choices=[0, 1],
+        help="basis gdb, GPU build: 1 keeps the Davidson subspace vectors in host memory "
+             "(--cpu_subspace 1). Default 0.",
+    )
     parser.add_argument("--shots", type=int)
     parser.add_argument(
         "--n-shot-batches",
@@ -370,6 +380,8 @@ def _env_values() -> dict[str, Any]:
         "solver_mode": env_first_str("SBD_SOLVER_MODE"),
         "method": env_first_str("SBD_METHOD"),
         "basis": env_first_str("SBD_BASIS"),
+        "gdb_ranks": env_int("SBD_GDB_RANKS"),
+        "cpu_subspace": env_int("SBD_CPU_SUBSPACE"),
         "shots": env_int("SBD_SHOTS"),
         "n_shot_batches": env_int("SBD_N_SHOT_BATCHES"),
         "saved_samples": env_first_str("SBD_SAVED_SAMPLES"),
@@ -611,6 +623,13 @@ def main() -> None:
     ).strip().lower()
     if basis not in ("tpb", "gdb"):
         raise RuntimeError(f"basis must be tpb or gdb (got {basis!r})")
+    gdb_ranks = int(_pick_value(args.gdb_ranks, config.get("gdb_ranks"), env.get("gdb_ranks"), 1))
+    cpu_subspace = int(
+        _pick_value(args.cpu_subspace, config.get("cpu_subspace"), env.get("cpu_subspace"), 0)
+    )
+    if gdb_ranks < 1 or cpu_subspace not in (0, 1):
+        raise RuntimeError(f"gdb_ranks must be >= 1 and cpu_subspace 0 or 1 "
+                           f"(got {gdb_ranks}, {cpu_subspace})")
     resource_class = "gpu" if solver_mode == "gpu" else "cpu"
     # CLI > config > env, matching every other option in this function. Previously this
     # read config only, so no launcher could set it.
@@ -835,6 +854,8 @@ def main() -> None:
         solver_mode=solver_mode,
         method=method,
         basis=basis,
+        gdb_ranks=gdb_ranks,
+        cpu_subspace=cpu_subspace,
         user_args=user_args,
     ).save(solver_block_name, overwrite=True)
 
@@ -909,6 +930,8 @@ def main() -> None:
     if sbd_executable_uhf:
         print(f"  SBD UHF executable: {Path(str(sbd_executable_uhf)).expanduser().resolve()}")
     print(f"  Basis: {basis}")
+    if basis == "gdb":
+        print(f"  GDB ranks: {gdb_ranks}, cpu_subspace: {cpu_subspace}")
     if sbd_executable_gdb:
         print(f"  SBD GDB executable: {Path(str(sbd_executable_gdb)).expanduser().resolve()}")
     print(f"  Script filename: {script_filename}")

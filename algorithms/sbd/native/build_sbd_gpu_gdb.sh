@@ -4,7 +4,13 @@
 # build_sbd_gpu.sh; writes only diag-gpu_gdb_rhf, so the TPB binaries are never touched.
 #
 # SBD_DIR: an sbd checkout (default ./sbd). SBD_COMMIT (optional): refuse to build from another
-# commit.
+# commit. patches/sbd-gdb-large.patch is applied to the checkout (idempotent): size_t determinant
+# counts in MultGDBThrust::Init, 64-bit CrAn indices in the GPU kernels, point-to-point MPI
+# transfers above INT_MAX elements in pieces, and a range check in redistribution_equal_bra_a, so
+# that one rank can hold more than ~3.6e8 determinants.
+#
+# CPU build of the same program (no CUDA; e.g. for the several-process tests):
+#   CCFLAGS="-std=c++17 -mp -fast" OUTBIN=diag-cpu_gdb_rhf ./build_sbd_gpu_gdb.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,6 +37,8 @@ fi
 
 # The opposite-spin 2-RDM sign fix (idempotent; already in upstream main since PR #98).
 "$SCRIPT_DIR/patches/apply_rdm_patches.sh" "$SBD_DIR" "$SCRIPT_DIR/patches/sbd-rdm-opposite-spin-sign.patch"
+# Large determinant counts per rank (idempotent; made against upstream main 58d50d1).
+"$SCRIPT_DIR/patches/apply_rdm_patches.sh" "$SBD_DIR" "$SCRIPT_DIR/patches/sbd-gdb-large.patch"
 
 rm -f "$SCRIPT_DIR"/main_gdb.o "$SCRIPT_DIR/$OUTBIN"
 echo "$CCCOM $CCFLAGS -c main_gdb.cc -o main_gdb.o -I$SBD_DIR/include"

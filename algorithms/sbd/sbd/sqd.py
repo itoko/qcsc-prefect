@@ -1407,14 +1407,15 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
     root = cfg.state_dir or os.path.join(str(davidson_solver.root_dir), "gdb_carry")
     os.makedirs(root, exist_ok=True)
     out = os.path.join(root, f"gdb_carry_t{trial_index:03d}_w{walker_index}_r{step:03d}_b{batch}.npz")
-    cinfo = gdb_basis.make_carry(sbd_result.gdb_wf_path, norb, cfg.rho, out,
+    wf_paths = list(sbd_result.gdb_wf_paths or [sbd_result.gdb_wf_path])
+    cinfo = gdb_basis.make_carry(wf_paths, norb, cfg.rho, out,
                                  closure="2x2" if cfg.cr == "pair" else "swap", origin=origin)
     del origin
     files.append(out)
-    job_dir = os.path.dirname(sbd_result.gdb_wf_path)
-    for name in ("dets.bin", os.path.basename(sbd_result.gdb_wf_path)):
+    job_dir = os.path.dirname(wf_paths[0])
+    for path in [os.path.join(job_dir, "dets.bin"), *wf_paths]:
         try:
-            os.remove(os.path.join(job_dir, name))
+            os.remove(path)
         except FileNotFoundError:
             pass
     logger.info("[gdb] trial %d step %d batch %d: solved %d determinants (%d with c != 0), carried %d "
@@ -1433,7 +1434,8 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
                     "; ".join(f"{k} {n} {pr:.4e} -> {ac:.4e} rho {rho:.3f}"
                               for k, (n, pr, ac, rho) in ow["string"].items()))
     rows = gdb_basis.bool_rows(cinfo["top_strings"][: math.isqrt(int(sqd_dim))], norb)
-    sbd_result = dataclasses.replace(sbd_result, gdb_carry_path=out, gdb_wf_path=None)
+    sbd_result = dataclasses.replace(sbd_result, gdb_carry_path=out, gdb_wf_path=None,
+                                     gdb_wf_paths=None)
     return sbd_result, rows, int(cinfo["dim"])
 
 

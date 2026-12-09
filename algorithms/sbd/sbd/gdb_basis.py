@@ -144,26 +144,42 @@ def write_dets(path, a: np.ndarray, b: np.ndarray) -> int:
     return int(rows.shape[0])
 
 
-def read_wf(path, norb: int, bit_length: int = 64):
-    """Read an sbd::SaveWavefunction file -> (alpha, beta, coefficients)."""
+def _wf_header(path) -> tuple[int, int]:
     with open(path, "rb") as fh:
         n, width = (int(x) for x in np.fromfile(fh, dtype="<u8", count=2))
-    words = np.memmap(path, dtype="<u8", mode="r", offset=16, shape=(n, width))
-    coef = np.array(np.memmap(path, dtype="<f8", mode="r", offset=16 + 8 * n * width, shape=(n,)))
-    if bit_length == 64:
-        lo = np.array(words[:, 0])
-        hi = np.array(words[:, 1]) if width > 1 else np.zeros(n, dtype=np.uint64)
-    else:
-        lo = np.zeros(n, dtype=np.uint64)
-        hi = np.zeros(n, dtype=np.uint64)
-        for p in range(2 * norb):
-            bit = (np.array(words[:, p // bit_length]) >> np.uint64(p % bit_length)) & np.uint64(1)
-            if p < 64:
-                lo |= bit << np.uint64(p)
-            else:
-                hi |= bit << np.uint64(p - 64)
-    del words
+    return n, width
+
+
+def read_wf(path, norb: int, bit_length: int = 64):
+    """Read sbd::SaveWavefunction file(s) -> (alpha, beta, coefficients). ``path`` is one file or a
+    sequence of them (one per rank, read in that order and concatenated)."""
+    paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
+    heads = [_wf_header(p) for p in paths]
+    total = sum(n for n, _ in heads)
+    lo = np.zeros(total, dtype=np.uint64)
+    hi = np.zeros(total, dtype=np.uint64)
+    coef = np.empty(total, dtype=np.float64)
+    pos = 0
+    for p, (n, width) in zip(paths, heads):
+        if n == 0:
+            continue
+        words = np.memmap(p, dtype="<u8", mode="r", offset=16, shape=(n, width))
+        coef[pos:pos + n] = np.memmap(p, dtype="<f8", mode="r", offset=16 + 8 * n * width, shape=(n,))
+        if bit_length == 64:
+            lo[pos:pos + n] = words[:, 0]
+            if width > 1:
+                hi[pos:pos + n] = words[:, 1]
+        else:
+            for q in range(2 * norb):
+                bit = (np.array(words[:, q // bit_length]) >> np.uint64(q % bit_length)) & np.uint64(1)
+                if q < 64:
+                    lo[pos:pos + n] |= bit << np.uint64(q)
+                else:
+                    hi[pos:pos + n] |= bit << np.uint64(q - 64)
+        del words
+        pos += n
     a, b = deinterleave(lo, hi)
+    del lo, hi
     return a, b, coef
 
 
@@ -316,8 +332,9 @@ def origin_weights(a, b, c2, strings, weights, origin) -> dict:
 
 def make_carry(wf_path, norb: int, rho: float, out_path, *, closure: str = "swap",
                bit_length: int = 64, origin: dict | None = None) -> dict:
-    """Read the solved vector, write the carried determinants + string weights to ``out_path``.
-    ``origin``: see origin_weights (its result is returned under "origin")."""
+    """Read the solved vector (``wf_path``: one file or the files of all ranks), write the carried
+    determinants + string weights to ``out_path``. ``origin``: see origin_weights (its result is
+    returned under "origin")."""
     a, b, c = read_wf(wf_path, norb, bit_length)
     c2 = c * c
     dim = len(c2)
