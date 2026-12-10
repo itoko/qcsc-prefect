@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import re
 import subprocess
 
 import numpy as np
@@ -199,7 +200,7 @@ def _solve_ranks(cwd, h1, g, a, b, norb, nel, ranks, extra=()):
     cwd.mkdir()
     fcidump.from_integrals(str(cwd / "fcidump.txt"), h1, g, norb, (nel, nel))
     gb.write_dets(cwd / "dets.bin", a, b)
-    _run(MULTI_EXE, cwd, TIGHT + ["--b_comm_size", str(ranks), "--t_comm_size", "1",
+    log = _run(MULTI_EXE, cwd, TIGHT + ["--b_comm_size", str(ranks), "--t_comm_size", "1",
                                   "--bit_length", "64", "--carryover_type", "0", "--init", "0",
                                   "--detfile", "dets.bin", "--fcidump", "fcidump.txt",
                                   "--savename", "wf", *extra])
@@ -210,7 +211,7 @@ def _solve_ranks(cwd, h1, g, a, b, norb, nel, ranks, extra=()):
     wfs = sorted(cwd.glob("wf[0-9][0-9][0-9][0-9][0-9][0-9].bin"))
     wa, wb, wc = gb.read_wf([str(x) for x in wfs], norb)
     return e, r1a, r1b, r2, len(wfs), dict(zip(zip(wa.tolist(), wb.tolist()), wc.tolist())), \
-        int(np.loadtxt(cwd / "gdb_dim.txt"))
+        int(np.loadtxt(cwd / "gdb_dim.txt")), log
 
 
 def _multi_case(norb, nel, seed):
@@ -229,7 +230,7 @@ def _multi_case(norb, nel, seed):
 
 
 @multi
-@pytest.mark.parametrize("dist", ["equal-bra-a", "input"])
+@pytest.mark.parametrize("dist", ["balanced-bra-a", "equal-bra-a", "input"])
 @pytest.mark.parametrize("norb,nel", [(6, 3), (8, 4)])
 def test_ranks_agree_with_one_rank(tmp_path, dist, norb, nel):
     h1, g, a, b = _multi_case(norb, nel, seed=norb)
@@ -249,6 +250,34 @@ def test_ranks_agree_with_one_rank(tmp_path, dist, norb, nel):
         cb = np.array([ref[5][k] for k in keys])
         sign = np.sign(ca @ cb)
         assert np.abs(ca * sign - cb).max() <= 1e-8
+
+
+def _per_rank(log):
+    m = re.search(r"determinants per rank:([ 0-9]+)", log)
+    return [int(x) for x in m.group(1).split()]
+
+
+@multi
+def test_balanced_distribution_evens_a_skewed_basis(tmp_path):
+    """Low alpha strings with many beta partners (as near HF): equal alpha counts per rank give
+    unequal determinant counts; balanced-bra-a evens them out and solves the same problem."""
+    norb, nel = 8, 4
+    h1, g, _, _ = _multi_case(norb, nel, seed=3)
+    s = np.array(sorted(sum(1 << p for p in c) for c in itertools.combinations(range(norb), nel)),
+                 dtype=np.int64)
+    a = np.concatenate([np.full(max(s.size - 4 * i, 2), s[i]) for i in range(s.size)])
+    b = np.concatenate([s[: max(s.size - 4 * i, 2)] for i in range(s.size)])
+    ref = _solve_ranks(tmp_path / "p1", h1, g, a, b, norb, nel, 1)
+    out = {}
+    for dist in ("equal-bra-a", "balanced-bra-a"):
+        out[dist] = _solve_ranks(tmp_path / dist, h1, g, a, b, norb, nel, 4,
+                                 extra=("--determinant_distribution", dist))
+        assert abs(out[dist][0] - ref[0]) <= 1e-10
+        assert sum(_per_rank(out[dist][7])) == a.size
+    eq, bal = _per_rank(out["equal-bra-a"][7]), _per_rank(out["balanced-bra-a"][7])
+    mean = a.size / 4
+    assert max(eq) / mean > 1.3
+    assert max(bal) - mean <= s.size                              # within one alpha string
 
 
 @multi

@@ -41,9 +41,11 @@ coefficients) and an empty `carryover.bin`. Build: `build_sbd_gpu_gdb.sh` (ROQUO
 
 Several processes (`--b_comm_size` = number of MPI ranks, `--t_comm_size 1`; the block's
 `gdb_ranks`): rank r reads rows [r n/P, (r+1) n/P) of the file, which must be sorted and free of
-duplicates (`sbd.gdb_basis.write_dets` writes it so), and `--determinant_distribution equal-bra-a`
-(default: each rank owns a contiguous range of alpha strings) or `input` (keep the slices) sets the
-layout; the log line `determinants per rank` shows the balance. The Davidson start vector is the HF
+duplicates (`sbd.gdb_basis.write_dets` writes it so), and `--determinant_distribution` sets the
+layout: `balanced-bra-a` (default: each rank owns a contiguous range of alpha strings holding the same
+number of determinants), `equal-bra-a` (`sbd::redistribution_equal_bra_a`: ranges with the same number
+of alpha strings, unbalanced when low-lying alpha strings carry more beta partners) or `input` (keep
+the slices); the log line `determinants per rank` shows the balance. The Davidson start vector is the HF
 determinant when it is in the basis. Each rank needs its own GPU (`CUDA_VISIBLE_DEVICES` per local
 rank; SBD does not call `cudaSetDevice`). `--cpu_subspace 1` (block field `cpu_subspace`) keeps the
 Davidson subspace vectors in host memory.

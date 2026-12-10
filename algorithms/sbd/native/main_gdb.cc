@@ -15,11 +15,16 @@
 // Several processes: the determinants are distributed over b_comm (--b_comm_size = number of
 // processes, t_comm_size = 1). Rank r reads rows [r*n/P, (r+1)*n/P) of the file, which must then be
 // sorted and free of duplicates (the Python side writes it so), and --determinant_distribution
-// picks the layout: equal-bra-a (default, sbd::redistribution_equal_bra_a: every rank owns a
-// contiguous range of alpha strings) or input (keep the contiguous slices). The Davidson start
+// picks the layout: balanced-bra-a (default: every rank owns a contiguous range of alpha strings
+// holding the same number of determinants), equal-bra-a (sbd::redistribution_equal_bra_a: ranges
+// with the same number of alpha strings) or input (keep the contiguous slices). The Davidson start
 // vector is the closed-shell HF determinant (lowest N spin-orbitals) when it is in the basis,
 // otherwise the first determinant of rank 0, or the one given by --initial_determinant_bitstring.
 #include <algorithm>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -35,6 +40,161 @@
 
 #include "sbd/sbd.h"
 #include "mpi.h"
+
+namespace {
+
+// Like sbd::redistribution_equal_bra_a, every rank ends up with a contiguous, disjoint range of
+// alpha strings (sorted by the beta-masked words, most significant word first), but the range
+// boundaries balance the number of determinants instead of the number of alpha strings. A rank
+// then differs from the mean by less than the largest number of determinants of one alpha string.
+// The rows are sorted (sbd::sort_bitarray) on return.
+void redistribution_balanced_bra_a(sbd::det_vector<size_t> & config, int clen, MPI_Comm comm) {
+  int mpi_size; MPI_Comm_size(comm, &mpi_size);
+  int mpi_rank; MPI_Comm_rank(comm, &mpi_rank);
+  // alpha spin-orbitals are the even bit positions of every word (bit_length is even)
+  constexpr size_t ALPHA_MASK = 0x5555555555555555ULL;
+  auto key_less = [clen](const size_t * x, const size_t * y) {
+    for(int k = clen - 1; k >= 0; k--) {
+      if( x[k] != y[k] ) return x[k] < y[k];
+    }
+    return false;
+  };
+
+  // 1. local rows in alpha order
+  const size_t n = config.size();
+  {
+    std::vector<size_t> idx(n);
+    std::iota(idx.begin(), idx.end(), size_t(0));
+    sbd::idx_sort_from_back<ALPHA_MASK>(idx, config, 0, n, clen - 1);
+    sbd::det_vector<size_t> tmp(n);
+    for(size_t i = 0; i < n; i++) tmp[i] = config[idx[i]];
+    config = std::move(tmp);
+  }
+  std::vector<size_t> alpha(n * clen);
+  for(size_t i = 0; i < n; i++)
+    for(int k = 0; k < clen; k++) alpha[i * clen + k] = config[i][k] & ALPHA_MASK;
+
+  // 2. local distinct alpha strings with their determinant counts: [clen words, count] per entry
+  std::vector<size_t> local;
+  for(size_t i = 0; i < n; ) {
+    size_t j = i + 1;
+    while( j < n && std::equal(&alpha[j * clen], &alpha[j * clen] + clen, &alpha[i * clen]) ) j++;
+    local.insert(local.end(), &alpha[i * clen], &alpha[i * clen] + clen);
+    local.push_back(j - i);
+    i = j;
+  }
+
+  // 3. all of them on every rank (one entry per alpha string and rank: small)
+  const int w = clen + 1;
+  int local_n = static_cast<int>(local.size());
+  std::vector<int> counts(mpi_size), displs(mpi_size, 0);
+  MPI_Allgather(&local_n, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+  for(int r = 1; r < mpi_size; r++) displs[r] = displs[r - 1] + counts[r - 1];
+  std::vector<size_t> all(static_cast<size_t>(displs[mpi_size - 1]) + counts[mpi_size - 1]);
+  MPI_Allgatherv(local.data(), local_n, SBD_MPI_SIZE_T, all.data(), counts.data(), displs.data(),
+                 SBD_MPI_SIZE_T, comm);
+  std::vector<size_t>().swap(local);
+  const size_t n_entries = all.size() / w;
+  std::vector<size_t> order(n_entries);
+  std::iota(order.begin(), order.end(), size_t(0));
+  std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+    return key_less(&all[x * w], &all[y * w]);
+  });
+  std::vector<size_t> keys;            // distinct alpha strings, ascending, clen words each
+  std::vector<size_t> cnt;             // determinants per alpha string (all ranks)
+  for(size_t e : order) {
+    const size_t * k = &all[e * w];
+    if( cnt.empty() || key_less(&keys[keys.size() - clen], k) ) {
+      keys.insert(keys.end(), k, k + clen);
+      cnt.push_back(0);
+    }
+    cnt.back() += k[clen];
+  }
+  std::vector<size_t>().swap(all);
+  const size_t n_alpha = cnt.size();
+  size_t total = 0;
+  for(size_t c : cnt) total += c;
+
+  // 4. rank r owns alpha strings [start[r], start[r+1]): the first string at which the count of
+  //    the strings before it reaches r * total / P starts rank r
+  std::vector<size_t> start(mpi_size + 1, n_alpha);
+  start[0] = 0;
+  {
+    size_t cum = 0;
+    int r = 1;
+    for(size_t k = 0; k < n_alpha && r < mpi_size; k++) {
+      while( r < mpi_size && cum >= (total * static_cast<size_t>(r)) / static_cast<size_t>(mpi_size) ) {
+        start[r++] = k;
+      }
+      cum += cnt[k];
+    }
+    // at least one alpha string per rank when there are enough of them
+    if( n_alpha >= static_cast<size_t>(mpi_size) ) {
+      for(int q = 1; q < mpi_size; q++) start[q] = std::max(start[q], start[q - 1] + 1);
+      for(int q = mpi_size - 1; q >= 1; q--) start[q] = std::min(start[q], start[q + 1] - 1);
+    }
+  }
+
+  // 5. destination of every local row (rows are in alpha order, so the alpha index only grows)
+  std::vector<int> dest(n);
+  std::vector<size_t> send_dets(mpi_size, 0);
+  {
+    size_t k = 0;
+    int r = 0;
+    for(size_t i = 0; i < n; i++) {
+      while( key_less(&keys[k * clen], &alpha[i * clen]) ) k++;
+      while( start[r + 1] <= k ) r++;
+      dest[i] = r;
+      send_dets[r]++;
+    }
+  }
+  std::vector<size_t>().swap(alpha);
+  std::vector<size_t>().swap(keys);
+
+  // 6. exchange (int counts in words: refuse instead of overflowing)
+  std::vector<size_t> recv_dets(mpi_size);
+  MPI_Alltoall(send_dets.data(), 1, SBD_MPI_SIZE_T, recv_dets.data(), 1, SBD_MPI_SIZE_T, comm);
+  size_t n_recv = 0;
+  for(int r = 0; r < mpi_size; r++) n_recv += recv_dets[r];
+  {
+    size_t local_max = std::max(n, n_recv) * static_cast<size_t>(clen), global_max = 0;
+    MPI_Allreduce(&local_max, &global_max, 1, SBD_MPI_SIZE_T, MPI_MAX, comm);
+    if( global_max > static_cast<size_t>(std::numeric_limits<int>::max()) ) {
+      throw std::overflow_error("redistribution_balanced_bra_a: " + std::to_string(global_max)
+                                + " words on one rank exceed the int range of MPI_Alltoallv");
+    }
+  }
+  std::vector<int> scount(mpi_size), sdispl(mpi_size, 0), rcount(mpi_size), rdispl(mpi_size, 0);
+  for(int r = 0; r < mpi_size; r++) {
+    scount[r] = static_cast<int>(send_dets[r] * clen);
+    rcount[r] = static_cast<int>(recv_dets[r] * clen);
+  }
+  for(int r = 1; r < mpi_size; r++) {
+    sdispl[r] = sdispl[r - 1] + scount[r - 1];
+    rdispl[r] = rdispl[r - 1] + rcount[r - 1];
+  }
+  std::vector<size_t> sendbuf(n * clen);
+  {
+    std::vector<int> fill(sdispl);
+    for(size_t i = 0; i < n; i++)
+      for(int k = 0; k < clen; k++) sendbuf[fill[dest[i]]++] = config[i][k];
+  }
+  std::vector<int>().swap(dest);
+  config = sbd::det_vector<size_t>(0);
+  std::vector<size_t> recvbuf(n_recv * clen);
+  MPI_Alltoallv(sendbuf.data(), scount.data(), sdispl.data(), SBD_MPI_SIZE_T,
+                recvbuf.data(), rcount.data(), rdispl.data(), SBD_MPI_SIZE_T, comm);
+  std::vector<size_t>().swap(sendbuf);
+
+  // 7. unpack and restore the solver order
+  config = sbd::det_vector<size_t>(n_recv);
+  for(size_t i = 0; i < n_recv; i++)
+    for(int k = 0; k < clen; k++) config[i][k] = recvbuf[i * clen + k];
+  std::vector<size_t>().swap(recvbuf);
+  sbd::sort_bitarray(config);
+}
+
+} // namespace
 
 int main(int argc, char * argv[]) {
 
@@ -76,10 +236,10 @@ int main(int argc, char * argv[]) {
   }
   std::string distribution = sbd_data.determinant_distribution;
   std::replace(distribution.begin(), distribution.end(), '_', '-');
-  if( distribution.empty() ) distribution = "equal-bra-a";
-  if( distribution != "equal-bra-a" && distribution != "input" ) {
+  if( distribution.empty() ) distribution = "balanced-bra-a";
+  if( distribution != "balanced-bra-a" && distribution != "equal-bra-a" && distribution != "input" ) {
     if( mpi_rank == 0 ) {
-      std::cerr << "main_gdb: --determinant_distribution must be equal-bra-a or input (got "
+      std::cerr << "main_gdb: --determinant_distribution must be balanced-bra-a, equal-bra-a or input (got "
                 << distribution << ")" << std::endl;
     }
     MPI_Abort(comm, 2);
@@ -214,7 +374,9 @@ int main(int argc, char * argv[]) {
       }
       MPI_Abort(comm, 2);
     }
-    if( distribution == "equal-bra-a" ) {
+    if( distribution == "balanced-bra-a" ) {
+      redistribution_balanced_bra_a(det, static_cast<int>(n_words), comm);
+    } else if( distribution == "equal-bra-a" ) {
       sbd::redistribution_equal_bra_a(det, bit_length, 2*static_cast<size_t>(L), comm);
     }
   } else if( !sorted_unique ) {
@@ -225,7 +387,14 @@ int main(int argc, char * argv[]) {
   size_t n_total = n_local;
   MPI_Allreduce(MPI_IN_PLACE, &n_total, 1, SBD_MPI_SIZE_T, MPI_SUM, comm);
   std::vector<size_t> n_per_rank(mpi_size);
-  MPI_Gather(&n_local, 1, SBD_MPI_SIZE_T, n_per_rank.data(), 1, SBD_MPI_SIZE_T, 0, comm);
+  MPI_Allgather(&n_local, 1, SBD_MPI_SIZE_T, n_per_rank.data(), 1, SBD_MPI_SIZE_T, comm);
+  if( *std::min_element(n_per_rank.begin(), n_per_rank.end()) == 0 ) {
+    if( mpi_rank == 0 ) {
+      std::cerr << "main_gdb: a rank holds no determinant (fewer alpha strings than ranks?); "
+                << "use fewer processes" << std::endl;
+    }
+    MPI_Abort(comm, 2);
+  }
   if( mpi_rank == 0 ) {
     std::cout << "main_gdb: loaded " << n_file << " determinants, " << n_total
               << " after sort/dedup (input " << (sorted_unique ? "already sorted" : "re-sorted")
