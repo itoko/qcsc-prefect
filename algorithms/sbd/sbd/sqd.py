@@ -1356,7 +1356,7 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
         string_info = None
         detail = f"product of {ci.size} strings"
     elif cfg.cr == "trim":
-        kept_strings = np.unique(np.concatenate([carry.a, carry.b]))
+        kept_strings = gdb_basis.par.unique(carry.a, carry.b)
         n_new = cfg.new_strings if cfg.new_strings >= 0 else math.isqrt(int(sqd_dim))
         u_rec, p_rec = gdb_basis.recovered_strings(bitstrings_post, probs_post, norb)
         lam = gdb_basis.weight_scale(u_rec, p_rec, carry.strings, carry.weights)
@@ -1387,7 +1387,7 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
                   f"(parents {fi.get('n_parents', 0)}, absent {fi.get('n_absent', 0)}), "
                   f"dropped {info['dropped']}")
     t_basis = perf_counter() - t0
-    strings = np.unique(np.concatenate([da, db]))
+    strings = gdb_basis.par.unique(da, db)
     logger.info("[gdb] trial %d step %d batch %d: %s basis, %d determinants, %d strings (%s; %.1f s)",
                 trial_index, step, batch + 1, cfg.cr, da.size, strings.size, detail, t_basis)
 

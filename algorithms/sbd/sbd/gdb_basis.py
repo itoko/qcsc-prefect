@@ -33,6 +33,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import par
+
 _M1 = np.uint64(0x5555555555555555)
 _M2 = np.uint64(0x3333333333333333)
 _M4 = np.uint64(0x0F0F0F0F0F0F0F0F)
@@ -103,13 +105,28 @@ def _compact32(w: np.ndarray) -> np.ndarray:
     return w
 
 
-def interleave(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(alpha, beta) strings -> (lo, hi) uint64 words of the 128-bit determinant."""
+def _interleave(a, b):
     a = np.asarray(a, dtype=np.int64).astype(np.uint64)
     b = np.asarray(b, dtype=np.int64).astype(np.uint64)
     s32 = np.uint64(32)
     lo = _spread32(a) | (_spread32(b) << np.uint64(1))
     hi = _spread32(a >> s32) | (_spread32(b >> s32) << np.uint64(1))
+    return lo, hi
+
+
+def interleave(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(alpha, beta) strings -> (lo, hi) uint64 words of the 128-bit determinant."""
+    a, b = np.asarray(a), np.asarray(b)
+    t = par.n_threads()
+    if a.size < par.SERIAL_BELOW or t <= 1:
+        return _interleave(a, b)
+    lo = np.empty(a.size, dtype=np.uint64)
+    hi = np.empty(a.size, dtype=np.uint64)
+
+    def work(bd):
+        lo[bd[0]:bd[1]], hi[bd[0]:bd[1]] = _interleave(a[bd[0]:bd[1]], b[bd[0]:bd[1]])
+
+    par._run(work, par._bounds(a.size, 4 * t), t)
     return lo, hi
 
 
@@ -127,8 +144,10 @@ def deinterleave(lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray
 def sorted_unique_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """(n, 2) uint64 rows (lo, hi), unique, in the solver's order (128-bit numeric)."""
     lo, hi = interleave(a, b)
-    order = np.lexsort((lo, hi))
-    lo, hi = lo[order], hi[order]
+    order = par.argsort(lo)
+    order = par.take(order, par.argsort(par.take(hi, order)))
+    lo, hi = par.take(lo, order), par.take(hi, order)
+    del order
     if lo.size:
         keep = np.empty(lo.size, dtype=bool)
         keep[0] = True
@@ -178,7 +197,13 @@ def read_wf(path, norb: int, bit_length: int = 64):
                     hi[pos:pos + n] |= bit << np.uint64(q - 64)
         del words
         pos += n
-    a, b = deinterleave(lo, hi)
+    a = np.empty(total, dtype=np.int64)
+    b = np.empty(total, dtype=np.int64)
+
+    def work(bd):
+        a[bd[0]:bd[1]], b[bd[0]:bd[1]] = deinterleave(lo[bd[0]:bd[1]], hi[bd[0]:bd[1]])
+
+    par._run(work, par._bounds(total, 4 * par.n_threads()), par.n_threads())
     del lo, hi
     return a, b, coef
 
@@ -214,7 +239,7 @@ def spin_halves(bitstrings: np.ndarray, norb: int) -> tuple[np.ndarray, np.ndarr
 def _keys(a, b, universe):
     """Determinant keys idx(a) * M + idx(b) over a sorted string universe (all strings present)."""
     m = np.int64(len(universe))
-    return np.searchsorted(universe, a).astype(np.int64) * m + np.searchsorted(universe, b)
+    return par.searchsorted(universe, a).astype(np.int64) * m + par.searchsorted(universe, b)
 
 
 def _unordered(a, b):
@@ -231,25 +256,25 @@ def unique_dets(a, b):
     """Unique determinants (order of first occurrence not kept)."""
     if len(a) == 0:
         return np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64)
-    u = np.unique(np.concatenate([a, b]))
-    k = np.unique(_keys(a, b, u))
+    u = par.unique(a, b)
+    k = par.unique(_keys(a, b, u))
     m = np.int64(len(u))
     return u[k // m], u[k % m]
 
 
 def _group_max(keys, scores):
     """Unique keys and the max score of each."""
-    order = np.argsort(keys, kind="stable")
-    sk = keys[order]
+    order = par.argsort(keys)
+    sk = par.take(keys, order)
     starts = np.flatnonzero(np.r_[True, sk[1:] != sk[:-1]]) if sk.size else np.empty(0, dtype=np.int64)
-    return sk[starts], np.maximum.reduceat(scores[order], starts) if sk.size else np.empty(0)
+    return sk[starts], np.maximum.reduceat(par.take(scores, order), starts) if sk.size else np.empty(0)
 
 
 def _take_unordered(ua, ub, score, n_dets):
     """Unordered pairs in descending score until n_dets determinants (2 per pair, 1 if a == b).
     Returns the determinants of both orientations and the scores of the pairs taken."""
-    order = np.argsort(-score, kind="stable")
-    cnt = np.where(ua[order] == ub[order], 1, 2)
+    order = par.argsort(-score)
+    cnt = np.where(par.take(ua, order) == par.take(ub, order), 1, 2)
     n_take = int(np.searchsorted(np.cumsum(cnt), n_dets, side="right"))
     sel = order[:n_take]
     xa, xb = _swap_close(ua[sel], ub[sel])
@@ -269,7 +294,8 @@ class GdbCarry:
 
 
 def string_weights(a, b, c2):
-    u, inv = np.unique(np.concatenate([a, b]), return_inverse=True)
+    u = par.unique(a, b)
+    inv = np.concatenate([par.searchsorted(u, a), par.searchsorted(u, b)])
     w = np.bincount(inv, weights=np.concatenate([c2, c2]), minlength=len(u)) / 2.0
     return u, w
 
@@ -283,21 +309,21 @@ def select_kept(a, b, c2, n_keep: int, closure: str = "swap"):
     nz = c2 > 0
     ua, ub = _unordered(np.asarray(a, dtype=np.int64)[nz], np.asarray(b, dtype=np.int64)[nz])
     c2 = c2[nz]
-    u = np.unique(np.concatenate([ua, ub]))
+    u = par.unique(ua, ub)
     keys, gmax = _group_max(_keys(ua, ub, u), c2)
     m = np.int64(len(u))
     ka, kb, kc = _take_unordered(u[keys // m], u[keys % m], gmax, n_keep)
     off = ka != kb
     kc = np.concatenate([kc, kc[off[: kc.size]]])
     if closure == "2x2":
-        da = np.unique(np.concatenate([ka, kb]))
+        da = par.unique(ka, kb)
         dk = np.isin(da, ka[ka == kb])                       # diagonals already kept
         da = da[~dk]
         ka = np.concatenate([ka, da])
         kb = np.concatenate([kb, da])
         kc = np.concatenate([kc, np.zeros(da.size)])
-    order = np.argsort(-kc, kind="stable")
-    return ka[order], kb[order], kc[order]
+    order = par.argsort(-kc)
+    return par.take(ka, order), par.take(kb, order), par.take(kc, order)
 
 
 def origin_weights(a, b, c2, strings, weights, origin) -> dict:
@@ -306,13 +332,15 @@ def origin_weights(a, b, c2, strings, weights, origin) -> dict:
     weight). Returns {"det": {name: sum |c|^2}, "string": {name: (n, predicted, actual,
     spearman(predicted, actual))}}."""
     oa, ob = np.asarray(origin["a"], dtype=np.int64), np.asarray(origin["b"], dtype=np.int64)
-    u = np.unique(np.concatenate([oa, ob, a, b]))
+    u = par.unique(oa, ob, a, b)
     ok = _keys(oa, ob, u)
-    order = np.argsort(ok, kind="stable")
-    ok, oc = ok[order], np.asarray(origin["codes"])[order]
+    order = par.argsort(ok)
+    ok, oc = par.take(ok, order), par.take(np.asarray(origin["codes"]), order)
+    del order
     wk = _keys(a, b, u)
-    pos = np.minimum(np.searchsorted(ok, wk), ok.size - 1)
-    code = np.where(ok[pos] == wk, oc[pos], -1)
+    pos = np.minimum(par.searchsorted(ok, wk), ok.size - 1)
+    code = np.where(par.take(ok, pos) == wk, par.take(oc, pos), -1)
+    del ok, oc, wk, pos
     out = {"det": {name: float(c2[code == k].sum()) for k, name in enumerate(DET_ORIGINS)
                    if np.any(np.asarray(origin["codes"]) == k)}}
     if origin.get("strings") is not None:
@@ -408,8 +436,8 @@ def _member(sorted_u, x):
     """x in sorted_u (elementwise)."""
     if len(sorted_u) == 0:
         return np.zeros(len(x), dtype=bool)
-    i = np.minimum(np.searchsorted(sorted_u, x), len(sorted_u) - 1)
-    return sorted_u[i] == x
+    i = np.minimum(par.searchsorted(sorted_u, x), len(sorted_u) - 1)
+    return par.take(sorted_u, i) == x
 
 
 def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_target: int, h1, eri,
@@ -434,14 +462,14 @@ def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_targe
     chunk = chunk0 or max(64, -(-n_target // per_parent))
 
     pa_, pb_ = np.asarray(present_a, dtype=np.int64), np.asarray(present_b, dtype=np.int64)
-    pu = np.unique(np.concatenate([pa_, pb_]))
-    pkeys = np.sort(_keys(pa_, pb_, pu))
+    pu = par.unique(pa_, pb_)
+    pkeys = par.sort(_keys(pa_, pb_, pu))
 
     def absent_mask(xa, xb):
         both = _member(pu, xa) & _member(pu, xb)
         out = np.ones(xa.size, dtype=bool)
         if both.any() and pkeys.size:
-            k = np.searchsorted(pu, xa[both]).astype(np.int64) * np.int64(len(pu)) + np.searchsorted(pu, xb[both])
+            k = par.searchsorted(pu, xa[both]).astype(np.int64) * np.int64(len(pu)) + par.searchsorted(pu, xb[both])
             out[both] = ~_member(pkeys, k)
         return out
 
@@ -458,7 +486,7 @@ def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_targe
         ca = np.concatenate([ga, ua[keep]]); cb = np.concatenate([gb, ub[keep]])
         cs = np.concatenate([gs, xs[keep]])
         if ca.size:
-            uu = np.unique(np.concatenate([ca, cb]))
+            uu = par.unique(ca, cb)
             keys, gs = _group_max(_keys(ca, cb, uu), cs)
             m = np.int64(len(uu))
             ga, gb = uu[keys // m], uu[keys % m]
@@ -548,8 +576,8 @@ def topk_pairs(weights: np.ndarray, n_dets: int, exclude_keys: np.ndarray):
     ui, uj = np.minimum(i, j), np.maximum(i, j)
     if exclude_keys.size:
         k = ui * n + uj
-        p = np.searchsorted(exclude_keys, k)
-        hit = (p < exclude_keys.size) & (exclude_keys[np.minimum(p, exclude_keys.size - 1)] == k)
+        p = par.searchsorted(exclude_keys, k)
+        hit = (p < exclude_keys.size) & (par.take(exclude_keys, np.minimum(p, exclude_keys.size - 1)) == k)
         ui, uj, r1, r2 = ui[~hit], uj[~hit], r1[~hit], r2[~hit]
     xa, xb, _ = _take_unordered(ui, uj, ws[r1] * ws[r2], n_dets)
     return xa, xb
@@ -614,7 +642,9 @@ def _pair_string_weights(a, b, w):
     if len(a) == 0:
         return np.empty(0, dtype=np.int64), np.empty(0)
     off = a != b
-    u, inv = np.unique(np.concatenate([a, b[off]]), return_inverse=True)
+    bo = b[off]
+    u = par.unique(a, bo)
+    inv = np.concatenate([par.searchsorted(u, a), par.searchsorted(u, bo)])
     return u, np.bincount(inv, weights=np.concatenate([w, w[off]]), minlength=len(u))
 
 
@@ -656,7 +686,7 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
     fu, fw = _pair_string_weights(ga, gb, gs * gs)
 
     # the subspace's strings: CR quota + the rest by predicted weight
-    s_carry = np.unique(np.concatenate([ka, kb]))
+    s_carry = par.unique(ka, kb)
     cr = np.setdiff1d(np.asarray(cr_strings, dtype=np.int64), np.union1d(carry.strings, s_carry))
     cand = np.setdiff1d(np.union1d(np.union1d(carry.strings, s_carry), fu), cr)
     if smax:
@@ -675,7 +705,7 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
     info["kept_dropped"] = int((~ok).sum())
     ka, kb = ka[ok], kb[ok]
     info["kept"] = int(ka.size)
-    s_kept = np.unique(np.concatenate([ka, kb]))
+    s_kept = par.unique(ka, kb)
     old = _member(np.asarray(carry.strings), pool)
     s_codes = np.where(_member(s_kept, pool), 0, np.where(_member(cr, pool), 3, np.where(old, 1, 2)))
     info["n_strings"] = int(pool.size)
@@ -701,9 +731,10 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
     info["n_weighted"] = int((w_pool > 0).sum())
     present_a = np.concatenate([ka, fa])
     present_b = np.concatenate([kb, fb])
-    pi, pj = np.searchsorted(pool, present_a), np.searchsorted(pool, present_b)
+    pi, pj = par.searchsorted(pool, present_a), par.searchsorted(pool, present_b)
     n = np.int64(pool.size)
-    excl = np.unique(np.minimum(pi, pj).astype(np.int64) * n + np.maximum(pi, pj))
+    excl = par.unique(np.minimum(pi, pj).astype(np.int64) * n + np.maximum(pi, pj))
+    del pi, pj
     i, j = topk_pairs(w_pool, int(dim) - int(present_a.size), excl)
     info["pairs"] = int(i.size)
     is_cr = s_codes == 3
@@ -732,8 +763,8 @@ def pair_basis(bitstrings_post, norb: int, n_elec: int, carry: GdbCarry | None, 
         ca, cb = carry.a, carry.b
     fixed_a, fixed_b = unique_dets(np.concatenate([ca, [hf]]), np.concatenate([cb, [hf]]))
     # sample-only determinants (not carried, not HF)
-    u = np.unique(np.concatenate([sa, sb, fixed_a, fixed_b]))
-    fk = np.sort(_keys(fixed_a, fixed_b, u))
+    u = par.unique(sa, sb, fixed_a, fixed_b)
+    fk = par.sort(_keys(fixed_a, fixed_b, u))
     sk = _keys(sa, sb, u)
     pos = np.minimum(np.searchsorted(fk, sk), fk.size - 1)
     in_fixed = fk[pos] == sk
@@ -746,8 +777,8 @@ def pair_basis(bitstrings_post, norb: int, n_elec: int, carry: GdbCarry | None, 
         if n_drop <= 0:
             return xa, xb
         ua, ub = _unordered(xa, xb)
-        uu = np.unique(np.concatenate([ua, ub]))
-        keys = np.unique(_keys(ua, ub, uu))
+        uu = par.unique(ua, ub)
+        keys = par.unique(_keys(ua, ub, uu))
         m = np.int64(len(uu))
         ga, gb = uu[keys // m], uu[keys % m]
         perm = rng.permutation(ga.size)
