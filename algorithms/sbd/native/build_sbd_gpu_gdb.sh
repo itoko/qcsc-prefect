@@ -7,7 +7,8 @@
 # commit. patches/sbd-gdb-large.patch is applied to the checkout (idempotent): size_t determinant
 # counts in MultGDBThrust::Init, 64-bit CrAn indices in the GPU kernels, point-to-point MPI
 # transfers above INT_MAX elements in pieces, and a range check in redistribution_equal_bra_a, so
-# that one rank can hold more than ~3.6e8 determinants.
+# that one rank can hold more than ~3.6e8 determinants; the GPU path also releases the host helper
+# tables once they are on the device.
 #
 # CPU build of the same program (no CUDA; e.g. for the several-process tests):
 #   CCFLAGS="-std=c++17 -mp -fast" OUTBIN=diag-cpu_gdb_rhf ./build_sbd_gpu_gdb.sh
