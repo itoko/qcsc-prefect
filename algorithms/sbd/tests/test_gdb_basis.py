@@ -54,6 +54,13 @@ def test_wf_roundtrip(tmp_path):
     gb.write_wf(tmp_path / "wf000000.bin", a, b, c, NORB)
     ra, rb, rc = gb.read_wf(tmp_path / "wf000000.bin", NORB)
     assert np.array_equal(ra, a) and np.array_equal(rb, b) and np.array_equal(rc, c)
+    # one file per rank: read in rank order and concatenated (an empty rank is allowed)
+    cuts = [0, 7, 7, 200, a.size]
+    paths = [tmp_path / f"wf{r:06d}.bin" for r in range(len(cuts) - 1)]
+    for r, path in enumerate(paths):
+        gb.write_wf(path, a[cuts[r]:cuts[r + 1]], b[cuts[r]:cuts[r + 1]], c[cuts[r]:cuts[r + 1]], NORB)
+    ma, mb, mc = gb.read_wf([str(x) for x in paths], NORB)
+    assert np.array_equal(ma, a) and np.array_equal(mb, b) and np.array_equal(mc, c)
 
 
 def _brute_pairs(w, n_dets, excl):

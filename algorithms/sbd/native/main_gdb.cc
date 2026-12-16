@@ -3,14 +3,22 @@
 // Same output files as main.cc (davidson_energy.txt, occ_a/b.txt, rdm1_a/b.txt, rdm2.txt), so the
 // Python side reads them with the same code, plus
 //   spin_square.txt   <S^2> of the solved state, from the alpha-beta 2-RDM block (--rdm != 0)
-//   gdb_dim.txt       number of determinants diagonalized (after sort/dedup)
-//   <savename>000000.bin  sbd::SaveWavefunction: [size_t n][size_t W][n*W words][n doubles]
+//   gdb_dim.txt       number of determinants diagonalized (after sort/dedup, all ranks)
+//   <savename>00000r.bin  sbd::SaveWavefunction of rank r: [size_t n][size_t W][n*W words][n doubles]
 //   carryover.bin     empty (the determinant carryover is selected on the Python side)
 //
 // Input determinant file (--detfile, default dets.bin): n rows of two little-endian uint64 words
 // (lo, hi); bit p of the 128-bit value is spin-orbital p = 2*orbital + spin (0 = alpha), the
-// interleaving sbd::gdb uses. Rows may come in any order; they are sorted and deduplicated here.
-// Single process only (b_comm_size = t_comm_size = 1).
+// interleaving sbd::gdb uses. Rows may come in any order on one process; they are sorted and
+// deduplicated here.
+//
+// Several processes: the determinants are distributed over b_comm (--b_comm_size = number of
+// processes, t_comm_size = 1). Rank r reads rows [r*n/P, (r+1)*n/P) of the file, which must then be
+// sorted and free of duplicates (the Python side writes it so), and --determinant_distribution
+// picks the layout: equal-bra-a (default, sbd::redistribution_equal_bra_a: every rank owns a
+// contiguous range of alpha strings) or input (keep the contiguous slices). The Davidson start
+// vector is the closed-shell HF determinant (lowest N spin-orbitals) when it is in the basis,
+// otherwise the first determinant of rank 0, or the one given by --initial_determinant_bitstring.
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -53,18 +61,34 @@ int main(int argc, char * argv[]) {
       savename = argv[i + 1];
     }
   }
-  if( mpi_size != 1 || sbd_data.b_comm_size != 1 || sbd_data.t_comm_size != 1 ) {
+  if( sbd_data.b_comm_size != mpi_size || sbd_data.t_comm_size != 1 ) {
     if( mpi_rank == 0 ) {
-      std::cerr << "main_gdb: only a single process (b_comm_size = t_comm_size = 1) is supported"
-                << std::endl;
+      std::cerr << "main_gdb: need --b_comm_size = number of processes (" << mpi_size
+                << ") and --t_comm_size 1" << std::endl;
     }
     MPI_Abort(comm, 2);
   }
   if( sbd_data.carryover_type != 0 ) {
-    std::cerr << "main_gdb: --carryover_type must be 0 (carryover is selected outside)" << std::endl;
+    if( mpi_rank == 0 ) {
+      std::cerr << "main_gdb: --carryover_type must be 0 (carryover is selected outside)" << std::endl;
+    }
     MPI_Abort(comm, 2);
   }
-  sbd::gdb::cout_options(sbd_data);
+  std::string distribution = sbd_data.determinant_distribution;
+  std::replace(distribution.begin(), distribution.end(), '_', '-');
+  if( distribution.empty() ) distribution = "equal-bra-a";
+  if( distribution != "equal-bra-a" && distribution != "input" ) {
+    if( mpi_rank == 0 ) {
+      std::cerr << "main_gdb: --determinant_distribution must be equal-bra-a or input (got "
+                << distribution << ")" << std::endl;
+    }
+    MPI_Abort(comm, 2);
+  }
+  if( mpi_rank == 0 ) {
+    sbd::gdb::cout_options(sbd_data);
+    std::cout << "# processes: " << mpi_size << ", determinant distribution: "
+              << (mpi_size > 1 ? distribution : std::string("single")) << std::endl;
+  }
 
   int L = 0;
   int N = 0;
@@ -84,7 +108,7 @@ int main(int argc, char * argv[]) {
   std::cout.precision(16);
 
   /**
-     load determinants
+     load determinants (rank r: rows [r*n/P, (r+1)*n/P))
   */
   const size_t bit_length = sbd_data.bit_length;
   const size_t n_words = (2*static_cast<size_t>(L) + bit_length - 1) / bit_length;
@@ -101,10 +125,17 @@ int main(int argc, char * argv[]) {
     std::cerr << "main_gdb: " << detfile << " size " << n_bytes << " is not a multiple of 16" << std::endl;
     MPI_Abort(comm, 2);
   }
-  const size_t n_in = n_bytes / 16;
+  const size_t n_file = n_bytes / 16;
+  const size_t row_begin = n_file * static_cast<size_t>(mpi_rank) / static_cast<size_t>(mpi_size);
+  const size_t row_end = n_file * static_cast<size_t>(mpi_rank + 1) / static_cast<size_t>(mpi_size);
+  const size_t n_in = row_end - row_begin;
   std::vector<uint64_t> raw(2*n_in);
-  ifs.seekg(0);
-  ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(n_bytes));
+  ifs.seekg(static_cast<std::streamoff>(16 * row_begin));
+  ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(16 * n_in));
+  if( !ifs ) {
+    std::cerr << "main_gdb: short read of " << detfile << " on rank " << mpi_rank << std::endl;
+    MPI_Abort(comm, 2);
+  }
   ifs.close();
 
   sbd::det_vector<size_t> det(n_in);
@@ -136,36 +167,96 @@ int main(int argc, char * argv[]) {
     }
     if( na + nb != N || na != nb ) n_bad++;
   }
+  MPI_Allreduce(MPI_IN_PLACE, &n_bad, 1, SBD_MPI_SIZE_T, MPI_SUM, comm);
   if( n_bad != 0 ) {
-    std::cerr << "main_gdb: input has a determinant with the wrong electron count (need "
-              << N/2 << " alpha + " << N/2 << " beta)" << std::endl;
+    if( mpi_rank == 0 ) {
+      std::cerr << "main_gdb: input has a determinant with the wrong electron count (need "
+                << N/2 << " alpha + " << N/2 << " beta)" << std::endl;
+    }
     MPI_Abort(comm, 2);
   }
 
+  // sorted and unique within the slice; across slices the last row of rank r must be below the
+  // first row of rank r+1 (several processes need a globally sorted, duplicate-free file)
   bool sorted_unique = true;
   for(size_t i = 1; i < n_in; i++) {
     if( !sbd::less_from_back(det[i-1], det[i]) ) { sorted_unique = false; break; }
   }
-  if( !sorted_unique ) {
+  if( mpi_size > 1 ) {
+    std::vector<size_t> first(n_words, 0), last(n_words, 0);
+    size_t has = n_in > 0 ? 1 : 0;
+    if( has ) {
+      for(size_t w = 0; w < n_words; w++) { first[w] = det[0][w]; last[w] = det[n_in-1][w]; }
+    }
+    std::vector<size_t> all_first(n_words*mpi_size), all_last(n_words*mpi_size), all_has(mpi_size);
+    MPI_Allgather(first.data(), static_cast<int>(n_words), SBD_MPI_SIZE_T,
+                  all_first.data(), static_cast<int>(n_words), SBD_MPI_SIZE_T, comm);
+    MPI_Allgather(last.data(), static_cast<int>(n_words), SBD_MPI_SIZE_T,
+                  all_last.data(), static_cast<int>(n_words), SBD_MPI_SIZE_T, comm);
+    MPI_Allgather(&has, 1, SBD_MPI_SIZE_T, all_has.data(), 1, SBD_MPI_SIZE_T, comm);
+    int ok = sorted_unique ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
+    // compare the last row of each non-empty slice with the first row of the next non-empty one
+    int prev = -1;
+    for(int r = 0; r < mpi_size && ok; r++) {
+      if( !all_has[r] ) continue;
+      if( prev >= 0 ) {
+        std::vector<size_t> a(all_last.begin() + n_words*prev, all_last.begin() + n_words*(prev+1));
+        std::vector<size_t> b(all_first.begin() + n_words*r, all_first.begin() + n_words*(r+1));
+        if( !sbd::less_from_back(a, b) ) ok = 0;
+      }
+      prev = r;
+    }
+    if( !ok ) {
+      if( mpi_rank == 0 ) {
+        std::cerr << "main_gdb: with several processes " << detfile
+                  << " must be sorted and free of duplicates" << std::endl;
+      }
+      MPI_Abort(comm, 2);
+    }
+    if( distribution == "equal-bra-a" ) {
+      sbd::redistribution_equal_bra_a(det, bit_length, 2*static_cast<size_t>(L), comm);
+    }
+  } else if( !sorted_unique ) {
     sbd::sort_bitarray(det);
   }
-  std::cout << "main_gdb: loaded " << n_in << " determinants, " << det.size()
-            << " after sort/dedup (input " << (sorted_unique ? "already sorted" : "re-sorted")
-            << "), bit_length " << bit_length << std::endl;
 
-  // --init 0 starts Davidson from det[0]; for the closed shell the HF determinant (lowest N
-  // spin-orbitals) is the smallest value, so it is det[0] whenever it is in the basis.
-  bool hf_first = true;
-  for(size_t p = 0; p < 2*static_cast<size_t>(L); p++) {
-    bool bit = (det[0][p / bit_length] >> (p % bit_length)) & 1;
-    if( bit != (p < static_cast<size_t>(N)) ) { hf_first = false; break; }
+  size_t n_local = det.size();
+  size_t n_total = n_local;
+  MPI_Allreduce(MPI_IN_PLACE, &n_total, 1, SBD_MPI_SIZE_T, MPI_SUM, comm);
+  std::vector<size_t> n_per_rank(mpi_size);
+  MPI_Gather(&n_local, 1, SBD_MPI_SIZE_T, n_per_rank.data(), 1, SBD_MPI_SIZE_T, 0, comm);
+  if( mpi_rank == 0 ) {
+    std::cout << "main_gdb: loaded " << n_file << " determinants, " << n_total
+              << " after sort/dedup (input " << (sorted_unique ? "already sorted" : "re-sorted")
+              << "), bit_length " << bit_length << std::endl;
+    if( mpi_size > 1 ) {
+      size_t n_max = *std::max_element(n_per_rank.begin(), n_per_rank.end());
+      std::cout << "main_gdb: determinants per rank:";
+      for(int r = 0; r < mpi_size; r++) std::cout << " " << n_per_rank[r];
+      std::cout << " (max/mean " << static_cast<double>(n_max) * mpi_size / static_cast<double>(n_total)
+                << ")" << std::endl;
+    }
   }
-  if( !hf_first ) {
-    std::cout << "main_gdb: WARNING the first determinant is not HF" << std::endl;
+
+  // Davidson start: the closed-shell HF determinant (lowest N spin-orbitals) unless one is given.
+  if( sbd_data.initial_determinant_bitstring.empty() ) {
+    std::vector<size_t> hf(n_words, 0);
+    for(size_t p = 0; p < static_cast<size_t>(N); p++) {
+      hf[p / bit_length] |= (static_cast<size_t>(1) << (p % bit_length));
+    }
+    size_t hf_found = std::find(det.begin(), det.end(), hf) != det.end() ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &hf_found, 1, SBD_MPI_SIZE_T, MPI_SUM, comm);
+    if( hf_found == 1 ) {
+      sbd_data.initial_determinant_bitstring = sbd::makestring(hf, bit_length, 2*static_cast<size_t>(L));
+    } else if( mpi_rank == 0 ) {
+      std::cout << "main_gdb: WARNING the HF determinant is not in the basis; "
+                << "Davidson starts from the first determinant of rank 0" << std::endl;
+    }
   }
-  {
+  if( mpi_rank == 0 ) {
     std::ofstream ofs("gdb_dim.txt");
-    ofs << det.size() << std::endl;
+    ofs << n_total << std::endl;
   }
 
   /**
@@ -179,6 +270,11 @@ int main(int argc, char * argv[]) {
   sbd::gdb::diag(comm,sbd_data,fcidump,det,std::string(""),savename,
                  energy,density,codet,one_p_rdm,two_p_rdm);
 
+  // every rank has the energy and the (allreduced) RDMs; rank 0 writes them
+  if( mpi_rank != 0 ) {
+    MPI_Finalize();
+    return 0;
+  }
   std::cout << "Davidson energy: " << energy << std::endl;
   {
     std::ofstream ofs_energy("davidson_energy.txt");

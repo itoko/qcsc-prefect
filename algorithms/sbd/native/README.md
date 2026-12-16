@@ -29,15 +29,24 @@ These files are consumed by the Prefect integration block to construct a corresp
 ## General determinant basis (`main_gdb.cc`)
 
 `main_gdb.cc` runs `sbd::gdb::diag` on an explicit determinant list (the solver block's `basis="gdb"`,
-RHF integrals, one process). Input `--detfile` (default `dets.bin`): rows of two little-endian uint64
+RHF integrals). Input `--detfile` (default `dets.bin`): rows of two little-endian uint64
 words (lo, hi) of a 128-bit value whose bit 2p is alpha orbital p and bit 2p+1 is beta orbital p, in
-any order (sorted and deduplicated by the solver). Pass `--bit_length 64`: with the default 20,
-`MultGDBThrust::Init` overflows an `int` above about 4e8 determinants for 45 orbitals. It writes the
+any order for one process (sorted and deduplicated by the solver). Pass `--bit_length 64`: with the
+default 20 a determinant takes ceil(2 NORB / 20) words instead of ceil(2 NORB / 64). It writes the
 same files as the RHF `main.cc` (`davidson_energy.txt`, `occ_a/b.txt`, `rdm1_a/b.txt`, spin-summed
 `rdm2.txt`) plus `spin_square.txt` (<S^2> from the alpha-beta 2-RDM block), `gdb_dim.txt`, the solved
-vector `<savename>000000.bin` (`sbd::SaveWavefunction`: n, words per row, rows, coefficients) and an
-empty `carryover.bin`. Build: `build_sbd_gpu_gdb.sh` (ROQUO: `sbatch build_sbd_gpu_gdb.sbatch`) ->
-`diag-gpu_gdb_rhf`.
+vector `<savename>00000r.bin` of every rank r (`sbd::SaveWavefunction`: n, words per row, rows,
+coefficients) and an empty `carryover.bin`. Build: `build_sbd_gpu_gdb.sh` (ROQUO:
+`sbatch build_sbd_gpu_gdb.sbatch`) -> `diag-gpu_gdb_rhf`; it applies `patches/sbd-gdb-large.patch`.
+
+Several processes (`--b_comm_size` = number of MPI ranks, `--t_comm_size 1`; the block's
+`gdb_ranks`): rank r reads rows [r n/P, (r+1) n/P) of the file, which must be sorted and free of
+duplicates (`sbd.gdb_basis.write_dets` writes it so), and `--determinant_distribution equal-bra-a`
+(default: each rank owns a contiguous range of alpha strings) or `input` (keep the slices) sets the
+layout; the log line `determinants per rank` shows the balance. The Davidson start vector is the HF
+determinant when it is in the basis. Each rank needs its own GPU (`CUDA_VISIBLE_DEVICES` per local
+rank; SBD does not call `cudaSetDevice`). `--cpu_subspace 1` (block field `cpu_subspace`) keeps the
+Davidson subspace vectors in host memory.
 
 ## Building the Executable on Miyabi
 

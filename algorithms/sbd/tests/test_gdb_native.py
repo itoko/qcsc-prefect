@@ -4,6 +4,9 @@ Needs CPU builds of both solvers; skipped unless SBD_GDB_EXE and SBD_TPB_EXE poi
 
     mpic++ -std=c++17 -O2 -fopenmp -I<sbd>/include native/main_gdb.cc -o diag_gdb_cpu <blas/lapack>
     mpic++ -std=c++17 -O2 -fopenmp -I<sbd>/include native/main.cc     -o diag_tpb_cpu <blas/lapack>
+
+The several-process tests (1 vs 2 / 4 ranks) need SBD_GDB_MULTI_EXE: an executable that starts as
+many ranks of main_gdb as its --b_comm_size says (mpirun inside).
 """
 
 from __future__ import annotations
@@ -23,8 +26,8 @@ from sbd import solver_job
 
 GDB_EXE = os.environ.get("SBD_GDB_EXE", "")
 TPB_EXE = os.environ.get("SBD_TPB_EXE", "")
-pytestmark = pytest.mark.skipif(not (GDB_EXE and TPB_EXE and os.path.exists(GDB_EXE) and os.path.exists(TPB_EXE)),
-                                reason="SBD_GDB_EXE / SBD_TPB_EXE not set")
+single = pytest.mark.skipif(not (GDB_EXE and TPB_EXE and os.path.exists(GDB_EXE) and os.path.exists(TPB_EXE)),
+                            reason="SBD_GDB_EXE / SBD_TPB_EXE not set")
 
 NORB, NEL = 6, 3
 
@@ -86,6 +89,7 @@ def _solve_gdb(tmp, h1, g, a, b):
     return log
 
 
+@single
 def test_product_basis_equals_tpb_and_fci(tmp_path):
     h1, g = _integrals()
     s = _strings()
@@ -110,6 +114,7 @@ def test_product_basis_equals_tpb_and_fci(tmp_path):
     assert "already sorted" in log
 
 
+@single
 def test_subset_matches_projected_pyscf(tmp_path):
     h1, g = _integrals(seed=9)
     s = _strings()
@@ -137,6 +142,7 @@ def test_subset_matches_projected_pyscf(tmp_path):
     assert np.allclose(np.abs(wc), np.abs(civec[ia, ib]), atol=1e-6)
 
 
+@single
 def test_bit_length_20_same_energy(tmp_path):
     h1, g = _integrals(seed=3)
     s = _strings()
@@ -153,6 +159,7 @@ def test_bit_length_20_same_energy(tmp_path):
     assert set(zip(wa.tolist(), wb.tolist())) == set(zip(a.tolist(), b.tolist()))
 
 
+@single
 def test_solver_job_files_and_args_drive_the_binary(tmp_path, monkeypatch):
     """solver_job's gdb argument list / input files / reader against the real binary."""
     monkeypatch.setattr(solver_job, "get_run_logger", lambda: __import__("logging").getLogger("t"))
@@ -177,3 +184,96 @@ def test_solver_job_files_and_args_drive_the_binary(tmp_path, monkeypatch):
     carry = gb.load_carry(tmp_path / "carry.npz")
     assert info["dim"] == a.size and carry.a.size <= a.size // 2
     assert carry.weights.sum() == pytest.approx(1.0, abs=1e-8)
+
+
+# ── several processes ─────────────────────────────────────────────────────────
+# SBD_GDB_MULTI_EXE: an executable that starts as many MPI ranks of main_gdb as its --b_comm_size
+# argument says (a wrapper script around mpirun); the CPU or the GPU build.
+MULTI_EXE = os.environ.get("SBD_GDB_MULTI_EXE", "")
+multi = pytest.mark.skipif(not (MULTI_EXE and os.path.exists(MULTI_EXE)),
+                           reason="SBD_GDB_MULTI_EXE not set")
+TIGHT = ["--block", "30", "--iteration", "40", "--tolerance", "1e-12", "--rdm", "1"]
+
+
+def _solve_ranks(cwd, h1, g, a, b, norb, nel, ranks, extra=()):
+    cwd.mkdir()
+    fcidump.from_integrals(str(cwd / "fcidump.txt"), h1, g, norb, (nel, nel))
+    gb.write_dets(cwd / "dets.bin", a, b)
+    _run(MULTI_EXE, cwd, TIGHT + ["--b_comm_size", str(ranks), "--t_comm_size", "1",
+                                  "--bit_length", "64", "--carryover_type", "0", "--init", "0",
+                                  "--detfile", "dets.bin", "--fcidump", "fcidump.txt",
+                                  "--savename", "wf", *extra])
+    e = float(np.loadtxt(cwd / "davidson_energy.txt"))
+    r1a = np.loadtxt(cwd / "rdm1_a.txt")
+    r1b = np.loadtxt(cwd / "rdm1_b.txt")
+    r2 = np.loadtxt(cwd / "rdm2.txt")
+    wfs = sorted(cwd.glob("wf[0-9][0-9][0-9][0-9][0-9][0-9].bin"))
+    wa, wb, wc = gb.read_wf([str(x) for x in wfs], norb)
+    return e, r1a, r1b, r2, len(wfs), dict(zip(zip(wa.tolist(), wb.tolist()), wc.tolist())), \
+        int(np.loadtxt(cwd / "gdb_dim.txt"))
+
+
+def _multi_case(norb, nel, seed):
+    rng = np.random.default_rng(seed)
+    h1 = rng.standard_normal((norb, norb)) * 0.3
+    h1 = h1 + h1.T - np.diag(np.arange(norb, 0, -1) * 0.8)
+    g = rng.standard_normal((norb,) * 4) * 0.05
+    g = g + g.transpose(1, 0, 2, 3); g = g + g.transpose(0, 1, 3, 2); g = g + g.transpose(2, 3, 0, 1)
+    g += np.einsum("pq,rs->pqrs", np.eye(norb), np.eye(norb)) * 0.5
+    s = np.array([sum(1 << p for p in c) for c in itertools.combinations(range(norb), nel)],
+                 dtype=np.int64)
+    a, b = np.repeat(s, s.size), np.tile(s, s.size)
+    pick = rng.random(a.size) < 0.45
+    pick |= (a == (1 << nel) - 1) & (b == (1 << nel) - 1)          # HF
+    return h1, g, a[pick], b[pick]
+
+
+@multi
+@pytest.mark.parametrize("dist", ["equal-bra-a", "input"])
+@pytest.mark.parametrize("norb,nel", [(6, 3), (8, 4)])
+def test_ranks_agree_with_one_rank(tmp_path, dist, norb, nel):
+    h1, g, a, b = _multi_case(norb, nel, seed=norb)
+    ref = _solve_ranks(tmp_path / "p1", h1, g, a, b, norb, nel, 1)
+    e_ref, _ = _projected_n(h1, g, a, b, norb, nel)
+    assert ref[0] == pytest.approx(e_ref, abs=1e-9)
+    for ranks in (2, 4):
+        out = _solve_ranks(tmp_path / f"p{ranks}", h1, g, a, b, norb, nel, ranks,
+                           extra=("--determinant_distribution", dist))
+        assert abs(out[0] - ref[0]) <= 1e-10
+        for x, y in zip(out[1:4], ref[1:4]):
+            assert np.abs(x - y).max() <= 1e-10
+        assert out[4] == ranks and out[6] == ref[6] == a.size
+        assert set(out[5]) == set(ref[5])
+        keys = list(ref[5])
+        ca = np.array([out[5][k] for k in keys])
+        cb = np.array([ref[5][k] for k in keys])
+        sign = np.sign(ca @ cb)
+        assert np.abs(ca * sign - cb).max() <= 1e-8
+
+
+@multi
+def test_ranks_refuse_an_unsorted_file(tmp_path):
+    h1, g, a, b = _multi_case(6, 3, seed=1)
+    cwd = tmp_path / "u"; cwd.mkdir()
+    fcidump.from_integrals(str(cwd / "fcidump.txt"), h1, g, 6, (3, 3))
+    rows = gb.sorted_unique_rows(a, b)[::-1]
+    np.ascontiguousarray(rows, dtype="<u8").tofile(cwd / "dets.bin")
+    out = subprocess.run([MULTI_EXE, *TIGHT, "--b_comm_size", "2", "--t_comm_size", "1",
+                          "--bit_length", "64", "--carryover_type", "0", "--detfile", "dets.bin",
+                          "--fcidump", "fcidump.txt", "--savename", "wf"],
+                         cwd=cwd, capture_output=True, text=True, timeout=300)
+    assert out.returncode != 0
+    assert "must be sorted" in out.stdout + out.stderr
+
+
+def _projected_n(h1, g, a, b, norb, nel):
+    nelec = (nel, nel)
+    na = cistring.num_strings(norb, nel)
+    h2e = fci.direct_spin1.absorb_h1e(h1, g, norb, nelec, 0.5)
+    ia, ib = cistring.strs2addr(norb, nel, a), cistring.strs2addr(norb, nel, b)
+    hm = np.zeros((a.size, a.size))
+    for k in range(a.size):
+        ci = np.zeros((na, na)); ci[ia[k], ib[k]] = 1.0
+        hm[:, k] = fci.direct_spin1.contract_2e(h2e, ci, norb, nelec)[ia, ib]
+    ev, vec = np.linalg.eigh(hm)
+    return ev[0], vec[:, 0]
