@@ -148,7 +148,7 @@ def test_det_fock_amplitudes_are_first_order_hamiltonian_singles():
     parents = [(s[0], s[0]), (s[3], s[7]), (s[7], s[3])]
     pa = np.array([p[0] for p in parents]); pb = np.array([p[1] for p in parents])
     pc = np.array([0.6, 0.1, 0.1])
-    xa, xb, xs = gb._singles(pa, pb, pc, h1, *gb._fock_tensors(h1, g), NORB)
+    xa, xb, xs = gb._singles(pa, pb, pc, gb._fock_tensors(gb.fock_integrals(h1, g)), NORB)
     best = {}
     for (p0, p1), c2 in zip(parents, pc):
         col = _h_column(h1, g, (p0, p1))
@@ -180,7 +180,7 @@ def test_det_fock_inject_cap_absent_and_closed():
     pa = np.array([s[0], s[3], s[7]]); pb = np.array([s[0], s[7], s[3]])
     pc = np.array([0.6, 0.1, 0.1])
     for cap in (1, 5, 12, 10_000):
-        fa, fb, info = gb.det_fock_inject(pa, pb, pc, pa, pb, cap, h1, g, NORB, chunk0=1)
+        fa, fb, info = gb.det_fock_inject(pa, pb, pc, pa, pb, cap, (h1, g), NORB, chunk0=1)
         pairs = set(zip(fa.tolist(), fb.tolist()))
         assert fa.size <= cap and len(pairs) == fa.size
         assert pairs == {(y, x) for x, y in pairs}
@@ -188,7 +188,7 @@ def test_det_fock_inject_cap_absent_and_closed():
         assert info["n_added"] == fa.size
     # with a large cap every distinct absent single of every parent is there
     assert info["n_parents"] == 3
-    xa, xb, _ = gb._singles(pa, pb, pc, h1, *gb._fock_tensors(h1, g), NORB)
+    xa, xb, _ = gb._singles(pa, pb, pc, gb._fock_tensors(gb.fock_integrals(h1, g)), NORB)
     allc = {(x, y) for x, y in zip(xa.tolist(), xb.tolist())} | {(y, x) for x, y in zip(xa.tolist(), xb.tolist())}
     assert pairs == allc - set(zip(pa.tolist(), pb.tolist()))
 
@@ -212,7 +212,7 @@ def test_trim_basis_budget_and_closure(with_fock):
     fock = None
     if with_fock:
         h1, g = _integrals(norb=8)
-        fock = (h1, g, 8, 100)
+        fock = ((h1, g), 8, 100)
     lam = float(np.median(carry.weights)) / 1e-3      # new strings on the scale of the old weights
     ta, tb, codes, info = gb.trim_basis(carry, 900, 3, new, lam=lam, floor=(new, np.full(new.size, 1e-3)),
                                         fock=fock)
@@ -252,7 +252,7 @@ def test_pair_basis_products_and_fock_keeps_dimension():
     st, w = gb.string_weights(a0, b0, c2)
     carry = gb.GdbCarry(a=ka, b=kb, c2=kc, strings=st, weights=w, dim=a0.size)
     a1, b1, _, info1 = gb.pair_basis(rows, NORB, NEL, carry, rng=np.random.default_rng(0))
-    a2, b2, c2_, info2 = gb.pair_basis(rows, NORB, NEL, carry, fock=(h1, g, 0.5), rng=np.random.default_rng(0))
+    a2, b2, c2_, info2 = gb.pair_basis(rows, NORB, NEL, carry, fock=((h1, g), 0.5), rng=np.random.default_rng(0))
     assert (c2_ == 1).sum() == info2["fock"]
     p2 = set(zip(a2.tolist(), b2.tolist()))
     assert len(p2) == a2.size and p2 == {(y, x) for x, y in p2}
@@ -310,7 +310,7 @@ def test_trim_smax_limits_strings_and_keeps_quotas(smax):
     kept_strings = set(np.concatenate([carry.a, carry.b]).tolist())
     cr = s[40:44]
     ta, tb, codes, info = gb.trim_basis(carry, 400, 3, cr, lam=1.0, floor=(cr, np.full(cr.size, 0.01)),
-                                        fock=(h1, g, 8, 100), smax=smax)
+                                        fock=((h1, g), 8, 100), smax=smax)
     used = set(np.concatenate([ta, tb]).tolist())
     assert len(used) <= smax
     pool, scodes, wpred = info["strings"]

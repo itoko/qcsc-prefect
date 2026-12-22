@@ -1,29 +1,44 @@
-"""Closed-shell subspaces in the general determinant basis (sbd::gdb).
+"""Subspaces in the general determinant basis (sbd::gdb).
 
 A determinant is a pair (a, b) of alpha / beta strings (int64, bit p = orbital p, as everywhere in
 sqd.py). The gdb solver (native/main_gdb.cc) takes rows of two uint64 words (lo, hi) of one 128-bit
 value in which bit 2p is alpha orbital p and bit 2p + 1 is beta orbital p, and writes the solved
 vector with sbd::SaveWavefunction.
 
+Alpha <-> beta exchange closure (``GDB_CLOSURE``):
+
+* ``swap``: (b, a) is in the subspace whenever (a, b) is; alpha and beta draw on one string set
+  (needs N_alpha = N_beta). The default for N_alpha = N_beta with the trim arm.
+* ``2x2``: ``swap`` plus (a, a) and (b, b); the default for N_alpha = N_beta with the pair arm.
+* ``none``: no closure; alpha and beta strings are kept, weighted and sampled separately. The
+  default (and the only choice) for N_alpha != N_beta.
+
+With the same alpha and beta integrals, ``swap`` / ``2x2`` give the subspaces of the restricted
+path; with unrestricted orbitals the exchange is not a symmetry of H, so ``none`` is the natural
+choice there.
+
 Two ways to build the next subspace from the previous solution (``SBD_BASIS=gdb``, ``GDB_CR``):
 
 * ``trim``: the first solve is the alpha x beta product of the string list the TPB path would draw.
-  Later solves use at most ``GDB_SMAX`` distinct strings: isqrt(D) new configuration-recovery
-  strings (a separate quota) plus the strings of highest predicted weight (previous string weight
-  + squared first-order amplitudes of the Fock candidates). Within them: the top ``GDB_RHO * D``
-  determinants of the previous solution by |c|^2 (closed under alpha <-> beta exchange), the
-  determinant-level Fock singles (``GDB_FOCK=det``), and string pairs (s, t) in the order of
-  w'(s) * w'(t), w' = predicted weight + lambda * p for the recovered strings (p their sampled
-  probability), up to the budget D.
-* ``pair``: the 2 x 2 products {a, b} x {a, b} of every recovered shot (a, b), plus the carried
-  determinants (same closure) and HF; the dimension is whatever this gives.
+  Later solves use at most ``GDB_SMAX`` distinct strings (per spin with closure ``none``): isqrt(D)
+  new configuration-recovery strings (a separate quota; per spin with ``none``) plus the strings of
+  highest predicted weight (previous string weight + squared first-order amplitudes of the Fock
+  candidates). Within them: the top ``GDB_RHO * D`` determinants of the previous solution by |c|^2
+  (closed as above), the determinant-level Fock singles (``GDB_FOCK=det``), and string pairs (s, t)
+  in the order of w'(s) * w'(t), w' = predicted weight + lambda * p for the recovered strings (p
+  their sampled probability), up to the budget D. With ``none``, s is an alpha and t a beta string.
+* ``pair``: the products of every recovered shot (a, b) under the closure ({a, b} x {a, b} for
+  ``2x2``, (a, b) and (b, a) for ``swap``, (a, b) for ``none``), plus the carried determinants
+  (same closure) and HF; the dimension is whatever this gives.
 
 Determinant-level Fock singles: parents are carried determinants D = (a, b) in |c|^2 order,
 candidates their single excitations (a', b) and (a, b'), ranked by the first-order amplitude
 |c_D F_ai(D)| / max(|F_aa(D) - F_ii(D)|, PT_GAP_MIN) with
-F^alpha_pq = h_pq + sum_{j in occ_a} [(pq|jj) - (pj|jq)] + sum_{j in occ_b} (pq|jj) (and alpha <->
-beta), F_ai(D) = <D'|H|D> up to sign. Candidates not in the subspace are added in that order up to
-the cap, closed under alpha <-> beta exchange.
+F^alpha_pq = h^alpha_pq + sum_{j in occ_a} [(pq|jj)_aa - (pj|jq)_aa] + sum_{j in occ_b} (pq|jj)_ab
+F^beta_pq  = h^beta_pq  + sum_{j in occ_b} [(pq|jj)_bb - (pj|jq)_bb] + sum_{j in occ_a} (jj|pq)_ab
+((pq|rs)_ab: p, q alpha and r, s beta orbitals; all blocks equal for restricted integrals),
+F_ai(D) = <D'|H|D> up to sign. Candidates not in the subspace are added in that order up to the
+cap, closed as above.
 """
 
 from __future__ import annotations
@@ -55,6 +70,23 @@ class GdbConfig:
     new_strings: int     # trim: new CR strings per solve (-1 = isqrt(D), the TPB string budget)
     smax: int            # trim: at most this many distinct strings (0 = no limit)
     state_dir: str       # where the carried-determinant files go ("" = next to the solver dirs)
+    closure: str = ""    # "swap" | "2x2" | "none" | "" (resolve_closure picks the default)
+
+
+CLOSURES = ("swap", "2x2", "none")
+
+
+def resolve_closure(cfg: GdbConfig, n_alpha: int, n_beta: int) -> str:
+    """The exchange closure to use: ``cfg.closure``, or by default ``swap`` (trim) / ``2x2``
+    (pair) for N_alpha = N_beta and ``none`` otherwise."""
+    if not cfg.closure:
+        if n_alpha != n_beta:
+            return "none"
+        return "2x2" if cfg.cr == "pair" else "swap"
+    if cfg.closure != "none" and n_alpha != n_beta:
+        raise ValueError(f"GDB_CLOSURE={cfg.closure} needs N_alpha = N_beta "
+                         f"(got {n_alpha}, {n_beta}); use none")
+    return cfg.closure
 
 
 def gdb_enabled() -> bool:
@@ -74,11 +106,15 @@ def gdb_config() -> GdbConfig:
     fmax = min(max(float(os.environ.get("GDB_FMAX", "").strip() or 0.5), 0.0), 1.0)
     raw = os.environ.get("GDB_NEW_STRINGS", "").strip().lower()
     new_strings = -1 if raw in ("", "auto") else int(raw)
+    closure = os.environ.get("GDB_CLOSURE", "").strip().lower()
+    if closure not in ("", *CLOSURES):
+        raise ValueError(f"GDB_CLOSURE must be swap, 2x2 or none (got {closure})")
     return GdbConfig(cr=cr, rho=rho, fock=fock, fmax=fmax,
                      dmax=int(float(os.environ.get("GDB_DMAX", "").strip() or 0)),
                      new_strings=new_strings,
                      smax=int(float(os.environ.get("GDB_SMAX", "").strip() or 0)),
-                     state_dir=os.environ.get("GDB_STATE_DIR", "").strip())
+                     state_dir=os.environ.get("GDB_STATE_DIR", "").strip(),
+                     closure=closure)
 
 
 # ── bit layout ────────────────────────────────────────────────────────────────
@@ -281,6 +317,27 @@ def _take_unordered(ua, ub, score, n_dets):
     return xa, xb, score[sel]
 
 
+def _pair_keys(a, b, ua, ub):
+    """Ordered determinant keys idx_a(a) * |ub| + idx_b(b) over the sorted alpha / beta string
+    universes ua / ub (all strings present)."""
+    return par.searchsorted(ua, a).astype(np.int64) * np.int64(len(ub)) + par.searchsorted(ub, b)
+
+
+def _take_ordered(a, b, score, n_dets):
+    """Determinants (a, b) in descending score (stable), at most n_dets of them; returns them
+    and their scores."""
+    sel = par.argsort(-score)[: max(int(n_dets), 0)]
+    return par.take(a, sel), par.take(b, sel), par.take(score, sel)
+
+
+def _string_sums(s, w):
+    """Sorted unique strings of s and the sum of w over each."""
+    if len(s) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0)
+    u = par.unique(s)
+    return u, np.bincount(par.searchsorted(u, s), weights=w, minlength=len(u))
+
+
 # ── carried determinants ──────────────────────────────────────────────────────
 
 @dataclass
@@ -291,6 +348,18 @@ class GdbCarry:
     strings: np.ndarray    # every string of the previous solution, sorted
     weights: np.ndarray    # its weight w(s) = (sum_b |c(s, b)|^2 + sum_a |c(a, s)|^2) / 2
     dim: int               # dimension of the previous solution
+    # per spin (closure "none"): alpha strings with w_a(s) = sum_b |c(s, b)|^2, beta likewise;
+    # None in files written with a closure: then both are (strings, weights)
+    strings_a: np.ndarray | None = None
+    weights_a: np.ndarray | None = None
+    strings_b: np.ndarray | None = None
+    weights_b: np.ndarray | None = None
+
+    def spin_strings(self):
+        """((alpha strings, weights), (beta strings, weights))."""
+        if self.strings_a is None:
+            return (self.strings, self.weights), (self.strings, self.weights)
+        return (self.strings_a, self.weights_a), (self.strings_b, self.weights_b)
 
 
 def string_weights(a, b, c2):
@@ -300,13 +369,26 @@ def string_weights(a, b, c2):
     return u, w
 
 
+def spin_string_weights(a, b, c2):
+    """Per-spin string weights: (alpha strings, w_a, beta strings, w_b) with
+    w_a(s) = sum_b |c(s, b)|^2 and w_b(t) = sum_a |c(a, t)|^2."""
+    c2 = np.asarray(c2, dtype=np.float64)
+    ua, wa = _string_sums(np.asarray(a, dtype=np.int64), c2)
+    ub, wb = _string_sums(np.asarray(b, dtype=np.int64), c2)
+    return ua, wa, ub, wb
+
+
 def select_kept(a, b, c2, n_keep: int, closure: str = "swap"):
     """Top determinants by |c|^2, closed under alpha <-> beta exchange, at most n_keep of them;
     only determinants with |c|^2 > 0 (a pair counts if either orientation has it) are kept
-    (closure "2x2" also adds (a, a) and (b, b) for every kept (a, b), beyond n_keep, with score 0).
+    (closure "2x2" also adds (a, a) and (b, b) for every kept (a, b), beyond n_keep, with score 0;
+    closure "none": the top n_keep determinants as they are).
     Returns (a, b, c2) in descending |c|^2 (an exchange partner gets the pair's max)."""
     c2 = np.asarray(c2, dtype=np.float64)
     nz = c2 > 0
+    if closure == "none":
+        return _take_ordered(np.asarray(a, dtype=np.int64)[nz], np.asarray(b, dtype=np.int64)[nz],
+                             c2[nz], n_keep)
     ua, ub = _unordered(np.asarray(a, dtype=np.int64)[nz], np.asarray(b, dtype=np.int64)[nz])
     c2 = c2[nz]
     u = par.unique(ua, ub)
@@ -329,8 +411,10 @@ def select_kept(a, b, c2, n_keep: int, closure: str = "swap"):
 def origin_weights(a, b, c2, strings, weights, origin) -> dict:
     """Weight of the solved vector by origin. ``origin`` = dict(a, b, codes) of the subspace (codes
     index DET_ORIGINS) and optionally strings = (strings, codes in STRING_ORIGINS, predicted
-    weight). Returns {"det": {name: sum |c|^2}, "string": {name: (n, predicted, actual,
-    spearman(predicted, actual))}}."""
+    weight), compared with the shared-string weights (strings, weights), or spin_strings = that
+    triple for alpha and for beta, compared with the per-spin weights of (a, b, c2). Returns
+    {"det": {name: sum |c|^2}, "string": {name: (n, predicted, actual,
+    spearman(predicted, actual))}} (with spin_strings over the strings of both spins)."""
     oa, ob = np.asarray(origin["a"], dtype=np.int64), np.asarray(origin["b"], dtype=np.int64)
     u = par.unique(oa, ob, a, b)
     ok = _keys(oa, ob, u)
@@ -343,11 +427,18 @@ def origin_weights(a, b, c2, strings, weights, origin) -> dict:
     del ok, oc, wk, pos
     out = {"det": {name: float(c2[code == k].sum()) for k, name in enumerate(DET_ORIGINS)
                    if np.any(np.asarray(origin["codes"]) == k)}}
+    triples = None
     if origin.get("strings") is not None:
+        su, sc, sp = origin["strings"]
+        triples = [(sc, sp, _lookup(strings, weights, su))]
+    elif origin.get("spin_strings") is not None:
+        ua, wa, ub, wb = spin_string_weights(a, b, c2)
+        triples = [(sc, sp, _lookup(ref, w, su))
+                   for (su, sc, sp), (ref, w) in zip(origin["spin_strings"], ((ua, wa), (ub, wb)))]
+    if triples is not None:
         from scipy.stats import spearmanr
 
-        su, sc, sp = origin["strings"]
-        actual = _lookup(strings, weights, su)
+        sc, sp, actual = (np.concatenate([t[k] for t in triples]) for k in range(3))
         out["string"] = {}
         for k, name in enumerate(STRING_ORIGINS):
             m = sc == k
@@ -361,28 +452,41 @@ def origin_weights(a, b, c2, strings, weights, origin) -> dict:
 def make_carry(wf_path, norb: int, rho: float, out_path, *, closure: str = "swap",
                bit_length: int = 64, origin: dict | None = None) -> dict:
     """Read the solved vector (``wf_path``: one file or the files of all ranks), write the carried
-    determinants + string weights to ``out_path``. ``origin``: see origin_weights (its result is
-    returned under "origin")."""
+    determinants + string weights (with closure "none" also the per-spin string weights) to
+    ``out_path``. ``origin``: see origin_weights (its result is returned under "origin").
+    "top_strings" are the strings by weight; with closure "none" "top_strings_a" / "top_strings_b"
+    the alpha / beta strings by their per-spin weights."""
     a, b, c = read_wf(wf_path, norb, bit_length)
     c2 = c * c
     dim = len(c2)
     strings, weights = string_weights(a, b, c2)
+    spin = {}
+    if closure == "none":
+        ua, wa, ub, wb = spin_string_weights(a, b, c2)
+        spin = dict(strings_a=ua, weights_a=wa, strings_b=ub, weights_b=wb)
     origin_stats = origin_weights(a, b, c2, strings, weights, origin) if origin is not None else None
     ka, kb, kc = select_kept(a, b, c2, int(rho * dim), closure=closure)
     tmp = str(out_path) + ".tmp"
     with open(tmp, "wb") as fh:
         np.savez(fh, a=ka, b=kb, c2=kc.astype(np.float64), strings=strings, weights=weights,
-                 dim=np.int64(dim))
+                 dim=np.int64(dim), **spin)
     os.replace(tmp, out_path)
-    return dict(dim=dim, kept=len(ka), kept_weight=float(kc.sum()) / max(float(c2.sum()), 1e-300),
-                nonzero=int((c2 > 0).sum()), n_strings=int(len(strings)), origin=origin_stats,
-                top_strings=strings[np.argsort(-weights, kind="stable")])
+    out = dict(dim=dim, kept=len(ka), kept_weight=float(kc.sum()) / max(float(c2.sum()), 1e-300),
+               nonzero=int((c2 > 0).sum()), n_strings=int(len(strings)), origin=origin_stats,
+               top_strings=strings[np.argsort(-weights, kind="stable")])
+    if spin:
+        out.update(n_strings_a=int(len(ua)), n_strings_b=int(len(ub)),
+                   top_strings_a=ua[np.argsort(-wa, kind="stable")],
+                   top_strings_b=ub[np.argsort(-wb, kind="stable")])
+    return out
 
 
 def load_carry(path) -> GdbCarry:
     with np.load(path) as z:
+        spin = {k: z[k] for k in ("strings_a", "weights_a", "strings_b", "weights_b")
+                if k in z.files}
         return GdbCarry(a=z["a"], b=z["b"], c2=z["c2"], strings=z["strings"], weights=z["weights"],
-                        dim=int(z["dim"]))
+                        dim=int(z["dim"]), **spin)
 
 
 # ── determinant-level Fock singles ───────────────────────────────────────────
@@ -391,12 +495,39 @@ def _occ_bits(s, norb):
     return ((np.asarray(s, dtype=np.int64)[:, None] >> np.arange(norb, dtype=np.int64)[None, :]) & 1)
 
 
-def _fock_tensors(h1, eri):
-    """J[p, q, j] = (pq|jj) and (J - K)[p, q, j] with K[p, q, j] = (pj|jq), flattened (pq, j)."""
-    norb = h1.shape[0]
-    jt = np.einsum("pqjj->pqj", eri).reshape(norb * norb, norb)
-    kt = np.einsum("pjjq->pqj", eri).reshape(norb * norb, norb)
-    return np.ascontiguousarray(jt), np.ascontiguousarray(jt - kt)
+def fock_integrals(h1, eri) -> tuple:
+    """Restricted integrals in the per-spin form the Fock functions take:
+    (h1_alpha, h1_beta, g_aa, g_ab, g_bb) = (h1, h1, eri, eri, eri)."""
+    return (h1, h1, eri, eri, eri)
+
+
+def _fock_tensors(ints):
+    """Per spin (alpha, beta): (h1, (J - K) of the same-spin block, J of the opposite-spin block),
+    flattened (pq, j): J[p, q, j] = (pq|jj), K[p, q, j] = (pj|jq); for beta the opposite-spin J is
+    (jj|pq)_ab. ``ints`` = (h1_alpha, h1_beta, g_aa, g_ab, g_bb), chemist's notation, g_ab[p, q, r,
+    s] = (pq|rs) with p, q alpha and r, s beta (see fock_integrals). Blocks given as the same array
+    are evaluated once."""
+    h1a, h1b, gaa, gab, gbb = (np.asarray(x, dtype=np.float64) for x in ints)   # keeps identity
+    norb = h1a.shape[0]
+
+    def j_of(g, spec="pqjj->pqj"):
+        return np.ascontiguousarray(np.einsum(spec, g).reshape(norb * norb, norb))
+
+    def jmk_of(g, jt):
+        kt = np.einsum("pjjq->pqj", g).reshape(norb * norb, norb)
+        return np.ascontiguousarray(jt - kt)
+
+    jt_a = j_of(gaa)
+    jmk_a = jmk_of(gaa, jt_a)
+    jmk_b = jmk_a if gbb is gaa else jmk_of(gbb, j_of(gbb))
+    jx_a = jt_a if gab is gaa else j_of(gab)
+    jx_b = jt_a if gab is gaa else j_of(gab, "jjpq->pqj")
+    return (h1a, jmk_a, jx_a), (h1b, jmk_b, jx_b)
+
+
+def _as_ints(ints):
+    """(h1, eri) -> fock_integrals(h1, eri); a 5-tuple as it is."""
+    return fock_integrals(*ints) if len(ints) == 2 else tuple(ints)
 
 
 # Denominator floor of the first-order amplitude (Hartree): keeps near-degenerate orbital pairs
@@ -404,16 +535,19 @@ def _fock_tensors(h1, eri):
 PT_GAP_MIN = 0.05
 
 
-def _singles(pa, pb, pc, h1, jt, jmk, norb, batch: int = 4096):
+def _singles(pa, pb, pc, tensors, norb, batch: int = 4096):
     """Single excitations of the parents and their first-order amplitudes
-    |c_D F_ai(D)| / max(|F_aa(D) - F_ii(D)|, PT_GAP_MIN) (no dedup)."""
+    |c_D F_ai(D)| / max(|F_aa(D) - F_ii(D)|, PT_GAP_MIN) (no dedup). ``tensors`` = _fock_tensors."""
+    (h1a, jmk_a, jx_a), (h1b, jmk_b, jx_b) = tensors
     out = []
     for s0 in range(0, len(pa), batch):
         ba, bb = pa[s0:s0 + batch], pb[s0:s0 + batch]
         na = _occ_bits(ba, norb).astype(np.float64)
         nb = _occ_bits(bb, norb).astype(np.float64)
         amp = np.sqrt(np.asarray(pc[s0:s0 + batch], dtype=np.float64))
-        for same, other, s_same, s_other, flip in ((na, nb, ba, bb, False), (nb, na, bb, ba, True)):
+        for same, other, s_same, s_other, flip, h1, jmk, jt in (
+                (na, nb, ba, bb, False, h1a, jmk_a, jx_a),
+                (nb, na, bb, ba, True, h1b, jmk_b, jx_b)):
             f = h1[None] + (same @ jmk.T + other @ jt.T).reshape(-1, norb, norb)
             occ = same.astype(bool)
             mask = (~occ)[:, :, None] & occ[:, None, :]       # [parent, a (virtual), i (occupied)]
@@ -440,12 +574,14 @@ def _member(sorted_u, x):
     return par.take(sorted_u, i) == x
 
 
-def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_target: int, h1, eri,
-                    norb: int, chunk0: int | None = None):
+def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_target: int, ints,
+                    norb: int, chunk0: int | None = None, *, closure: str = "swap"):
     """Distinct determinant-level Fock singles of the parents (|c|^2 descending) absent from the
-    present set (closed under alpha <-> beta exchange), as unordered pairs (a <= b) with the max
-    first-order amplitude over parents. Parents are taken in growing chunks until the candidates
-    cover ``n_target`` determinants or the parents run out. Returns (a, b, amplitude, info)."""
+    present set, with the max first-order amplitude over parents: with closure "swap" / "2x2" as
+    unordered pairs (a <= b; the present set is closed under alpha <-> beta exchange), with "none"
+    as determinants (a, b). ``ints`` = (h1_alpha, h1_beta, g_aa, g_ab, g_bb) (see _fock_tensors) or
+    restricted (h1, eri). Parents are taken in growing chunks until the candidates cover
+    ``n_target`` determinants or the parents run out. Returns (a, b, amplitude, info)."""
     empty = np.empty(0, dtype=np.int64)
     pa = np.asarray(parent_a, dtype=np.int64)
     pb = np.asarray(parent_b, dtype=np.int64)
@@ -455,11 +591,13 @@ def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_targe
     info = dict(n_parents=0, n_candidates=0, n_absent=0)
     if n_target <= 0 or pa.size == 0:
         return empty, empty, np.empty(0), info
-    h1 = np.asarray(h1, dtype=np.float64)
-    jt, jmk = _fock_tensors(h1, np.asarray(eri, dtype=np.float64))
-    n_el = int(bin(int(pa[0])).count("1"))
-    per_parent = max(2 * n_el * (norb - n_el), 1)
+    tensors = _fock_tensors(_as_ints(ints))
+    n_a, n_b = int(bin(int(pa[0])).count("1")), int(bin(int(pb[0])).count("1"))
+    per_parent = max(n_a * (norb - n_a) + n_b * (norb - n_b), 1)
     chunk = chunk0 or max(64, -(-n_target // per_parent))
+    if closure == "none":
+        return _fock_candidates_ordered(pa, pb, pc, present_a, present_b, n_target, tensors, norb,
+                                        chunk, info)
 
     pa_, pb_ = np.asarray(present_a, dtype=np.int64), np.asarray(present_b, dtype=np.int64)
     pu = par.unique(pa_, pb_)
@@ -478,7 +616,7 @@ def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_targe
     done = 0
     while True:
         sl = slice(done, min(done + chunk, pa.size))
-        xa, xb, xs = _singles(pa[sl], pb[sl], pc[sl], h1, jt, jmk, norb)
+        xa, xb, xs = _singles(pa[sl], pb[sl], pc[sl], tensors, norb)
         done = sl.stop
         ua, ub = _unordered(xa, xb)
         keep = absent_mask(ua, ub)
@@ -499,19 +637,64 @@ def fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, n_targe
     return ga, gb, gs, info
 
 
-def det_fock_inject(parent_a, parent_b, parent_c2, present_a, present_b, cap: int, h1, eri,
-                    norb: int, chunk0: int | None = None, allowed: np.ndarray | None = None):
+def _fock_candidates_ordered(pa, pb, pc, present_a, present_b, n_target, tensors, norb, chunk,
+                             info):
+    """fock_candidates with closure "none": determinants (a, b), absent from the present set."""
+    empty = np.empty(0, dtype=np.int64)
+    pa_, pb_ = np.asarray(present_a, dtype=np.int64), np.asarray(present_b, dtype=np.int64)
+    pu_a, pu_b = par.unique(pa_), par.unique(pb_)
+    pkeys = par.sort(_pair_keys(pa_, pb_, pu_a, pu_b))
+
+    def absent_mask(xa, xb):
+        both = _member(pu_a, xa) & _member(pu_b, xb)
+        out = np.ones(xa.size, dtype=bool)
+        if both.any() and pkeys.size:
+            out[both] = ~_member(pkeys, _pair_keys(xa[both], xb[both], pu_a, pu_b))
+        return out
+
+    ga = gb = empty
+    gs = np.empty(0)
+    done = 0
+    while True:
+        sl = slice(done, min(done + chunk, pa.size))
+        xa, xb, xs = _singles(pa[sl], pb[sl], pc[sl], tensors, norb)
+        done = sl.stop
+        keep = absent_mask(xa, xb)
+        info["n_candidates"] += int(xa.size)
+        ca = np.concatenate([ga, xa[keep]])
+        cb = np.concatenate([gb, xb[keep]])
+        cs = np.concatenate([gs, xs[keep]])
+        if ca.size:
+            ua, ub = par.unique(ca), par.unique(cb)
+            keys, gs = _group_max(_pair_keys(ca, cb, ua, ub), cs)
+            m = np.int64(len(ub))
+            ga, gb = ua[keys // m], ub[keys % m]
+        if ga.size >= n_target or done >= pa.size:
+            break
+        chunk *= 2
+    info["n_parents"] = done
+    info["n_absent"] = int(ga.size)
+    return ga, gb, gs, info
+
+
+def det_fock_inject(parent_a, parent_b, parent_c2, present_a, present_b, cap: int, ints,
+                    norb: int, chunk0: int | None = None, allowed=None, *, closure: str = "swap"):
     """Determinant-level Fock singles (fock_candidates) taken in descending first-order amplitude
-    up to ``cap`` determinants (closed under alpha <-> beta exchange); with ``allowed`` (sorted
-    strings) only candidates whose two strings are both in it. Returns (a, b, info)."""
+    up to ``cap`` determinants (closed under alpha <-> beta exchange unless closure is "none");
+    with ``allowed`` (sorted strings; with closure "none" a pair (alpha strings, beta strings))
+    only candidates whose two strings are both in it. Returns (a, b, info)."""
     ga, gb, gs, info = fock_candidates(parent_a, parent_b, parent_c2, present_a, present_b, cap,
-                                       h1, eri, norb, chunk0)
+                                       ints, norb, chunk0, closure=closure)
     info.update(n_added=0, smin=0.0, smax=0.0, n_allowed=int(ga.size))
     if allowed is not None and ga.size:
-        ok = _member(allowed, ga) & _member(allowed, gb)
+        al_a, al_b = allowed if closure == "none" else (allowed, allowed)
+        ok = _member(al_a, ga) & _member(al_b, gb)
         ga, gb, gs = ga[ok], gb[ok], gs[ok]
         info["n_allowed"] = int(ga.size)
-    fa, fb, taken = _take_unordered(ga, gb, gs, cap)
+    if closure == "none":
+        fa, fb, taken = _take_ordered(ga, gb, gs, cap)
+    else:
+        fa, fb, taken = _take_unordered(ga, gb, gs, cap)
     info["n_added"] = int(fa.size)
     if taken.size:
         info["smax"] = float(taken[0])
@@ -583,6 +766,67 @@ def topk_pairs(weights: np.ndarray, n_dets: int, exclude_keys: np.ndarray):
     return xa, xb
 
 
+def topk_pairs_ordered(weights_a: np.ndarray, weights_b: np.ndarray, n_dets: int,
+                       exclude_keys: np.ndarray):
+    """topk_pairs without exchange closure: alpha / beta string-index pairs (i, j) in descending
+    weights_a[i] * weights_b[j], at most n_dets of them, skipping pairs whose key
+    i * len(weights_b) + j is in the sorted ``exclude_keys``. Only strings with positive weight
+    take part; among pairs of equal score the lower alpha, then beta, string ranks come first.
+    Returns (i, j) int64 arrays."""
+    wa = np.asarray(weights_a, dtype=np.float64)
+    wb = np.asarray(weights_b, dtype=np.float64)
+    nb_all = np.int64(len(wb))
+    empty = np.empty(0, dtype=np.int64)
+    exclude_keys = np.asarray(exclude_keys, dtype=np.int64)
+    if n_dets <= 0:
+        return empty, empty
+    oa, ob = np.argsort(-wa, kind="stable"), np.argsort(-wb, kind="stable")
+    was, wbs = wa[oa], wb[ob]
+    ma, mb = int((was > 0).sum()), int((wbs > 0).sum())
+    if ma == 0 or mb == 0:
+        return empty, empty
+    was, wbs = was[:ma], wbs[:mb]
+    neg = -wbs                                                 # ascending, for searchsorted
+    # pairs to enumerate: enough even if every excluded pair falls into the enumerated set
+    need = int(n_dets) + int(exclude_keys.size)
+
+    def lengths(tau):
+        # for each alpha rank, the number of beta ranks with was[r1] * wbs[r2] >= tau
+        return np.searchsorted(neg, -tau / was, side="right")
+
+    if ma * mb <= need:
+        lens = np.full(ma, mb)
+    else:
+        # count(e^lo) = all, count(e^hi) = 0
+        lo = np.log(was[-1]) + np.log(wbs[-1]) - 1.0
+        hi = np.log(was[0]) + np.log(wbs[0]) + 1.0
+        for _ in range(100):
+            mid = 0.5 * (lo + hi)
+            if lengths(np.exp(mid)).sum() >= need:
+                lo = mid
+            else:
+                hi = mid
+        len_hi = lengths(np.exp(hi))                           # strictly above the cut: < need
+        len_lo = lengths(np.exp(lo))                           # down to the cut: >= need
+        # pairs between the two (ties at the cut) only as many as still needed, lowest r1 first
+        extra = np.maximum(len_lo - len_hi, 0)
+        short = need - int(len_hi.sum())
+        extra = np.minimum(extra, np.maximum(short - (np.cumsum(extra) - extra), 0))
+        lens = len_hi + extra
+    r1 = np.repeat(np.arange(ma, dtype=np.int64), lens)
+    starts = np.cumsum(lens) - lens
+    r2 = np.arange(int(lens.sum()), dtype=np.int64) - np.repeat(starts, lens)
+    i, j = oa[r1].astype(np.int64), ob[r2].astype(np.int64)
+    if exclude_keys.size:
+        k = i * nb_all + j
+        p = par.searchsorted(exclude_keys, k)
+        hit = (p < exclude_keys.size) & (
+            par.take(exclude_keys, np.minimum(p, exclude_keys.size - 1)) == k)
+        i, j, r1, r2 = i[~hit], j[~hit], r1[~hit], r2[~hit]
+    xa, xb, _ = _take_ordered(i, j, was[r1] * wbs[r2], n_dets)
+    return xa, xb
+
+
 def recovered_strings(bitstrings_post, probs_post, norb: int):
     """Recovered strings (alpha and beta halves pooled, as subsample_close_shell) and their
     probabilities p (sorted by string)."""
@@ -593,6 +837,18 @@ def recovered_strings(bitstrings_post, probs_post, norb: int):
     p = np.bincount(inv, weights=np.tile(np.asarray(probs_post, dtype=np.float64), 2) / 2.0,
                     minlength=len(u))
     return u, p
+
+
+def recovered_spin_strings(bitstrings_post, probs_post, norb: int):
+    """Recovered alpha and beta strings separately (as subsample_open_shell): ((alpha strings, p),
+    (beta strings, p)), p the summed probability of the shots with that string (sorted by
+    string)."""
+    if len(bitstrings_post) == 0:
+        e = (np.empty(0, dtype=np.int64), np.empty(0))
+        return e, e
+    alpha, beta = spin_halves(np.asarray(bitstrings_post), norb)
+    probs = np.asarray(probs_post, dtype=np.float64)
+    return _string_sums(alpha, probs), _string_sums(beta, probs)
 
 
 def weight_scale(u, p, ref_strings, ref_weights) -> float:
@@ -648,11 +904,20 @@ def _pair_string_weights(a, b, w):
     return u, np.bincount(inv, weights=np.concatenate([w, w[off]]), minlength=len(u))
 
 
-def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
-               lam: float = 1.0, *, floor: tuple | None = None, fock: tuple | None = None,
-               smax: int = 0):
+def _electrons(n_elec) -> tuple[int, int]:
+    return (int(n_elec), int(n_elec)) if np.isscalar(n_elec) else (int(n_elec[0]), int(n_elec[1]))
+
+
+def trim_basis(carry: GdbCarry, dim: int, n_elec, cr_strings, lam=1.0, *,
+               floor: tuple | None = None, fock: tuple | None = None, smax: int = 0,
+               closure: str = "swap"):
     """Subspace of the trim arm after the first solve: the carried determinants and HF, the Fock
-    singles (``fock`` = (h1, eri, norb, cap), or None) and string pairs by weight up to ``dim``.
+    singles (``fock`` = (ints, norb, cap) with ints as in fock_candidates, or None) and string pairs
+    by weight up to ``dim``. ``n_elec`` = (N_alpha, N_beta) (or one number for both).
+
+    With closure "swap" / "2x2" alpha and beta draw on one string set, and ``cr_strings``, ``lam``
+    and ``floor`` are that set's; with closure "none" (_trim_basis_spin) each of them is a pair
+    (alpha, beta) and everything below holds per spin.
 
     Strings. With ``smax`` > 0 the subspace uses at most smax distinct strings: the
     configuration-recovery strings ``cr_strings`` are a separate quota, and the other smax - |CR|
@@ -667,9 +932,16 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
     coefficients vanish.
 
     Returns (a, b, codes, info): codes index DET_ORIGINS; info["strings"] = (strings, origin code
-    in STRING_ORIGINS, predicted weight w') for the subspace's strings."""
+    in STRING_ORIGINS, predicted weight w') for the subspace's strings (closure "none":
+    info["spin_strings"] = that triple for alpha and for beta)."""
+    if closure == "none":
+        return _trim_basis_spin(carry, dim, _electrons(n_elec), cr_strings, lam, floor=floor,
+                                fock=fock, smax=smax)
+    n_a, n_b = _electrons(n_elec)
+    if n_a != n_b:
+        raise ValueError(f"closure {closure!r} needs N_alpha = N_beta (got {n_a}, {n_b})")
     empty = np.empty(0, dtype=np.int64)
-    hf = np.int64((1 << n_elec) - 1)
+    hf = np.int64((1 << n_a) - 1)
     ka, kb = carry.a, carry.b
     if not np.any((ka == hf) & (kb == hf)):
         ka, kb = np.concatenate([[hf], ka]), np.concatenate([[hf], kb])
@@ -680,9 +952,9 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
     ga = gb = empty
     gs = np.empty(0)
     if fock is not None:
-        h1, eri, norb, cap = fock
+        ints, norb, cap = fock
         ga, gb, gs, info["fock_info"] = fock_candidates(carry.a, carry.b, carry.c2, ka, kb, cap,
-                                                         h1, eri, norb)
+                                                         ints, norb)
     fu, fw = _pair_string_weights(ga, gb, gs * gs)
 
     # the subspace's strings: CR quota + the rest by predicted weight
@@ -744,24 +1016,130 @@ def trim_basis(carry: GdbCarry, dim: int, n_elec: int, cr_strings: np.ndarray,
     return (np.concatenate([present_a, pool[i]]), np.concatenate([present_b, pool[j]]), codes, info)
 
 
-# ── pair: 2 x 2 products of the recovered shots ──────────────────────────────
+def _trim_basis_spin(carry: GdbCarry, dim: int, n_elec: tuple[int, int], cr_strings, lam, *,
+                     floor=None, fock=None, smax: int = 0):
+    """trim_basis with closure "none": the string selection per spin (at most smax alpha and smax
+    beta strings, CR quotas cr_strings = (alpha, beta), lam = (lambda_a, lambda_b), floor =
+    ((alpha strings, p), (beta strings, p))), pairs (alpha string, beta string) by
+    w'_a(s) * w'_b(t)."""
+    empty = np.empty(0, dtype=np.int64)
+    hf = tuple(np.int64((1 << n) - 1) for n in n_elec)
+    ka, kb = carry.a, carry.b
+    if not np.any((ka == hf[0]) & (kb == hf[1])):
+        ka, kb = np.concatenate([[hf[0]], ka]), np.concatenate([[hf[1]], kb])
+    lam = tuple(float(x) for x in lam)
+    info = dict(kept=0, kept_dropped=0, fock=0, pairs=0, lam=lam, n_strings=0, n_cr=0,
+                n_kept_strings=0, n_old=0, n_fock_strings=0, fock_info=None)
 
-def pair_basis(bitstrings_post, norb: int, n_elec: int, carry: GdbCarry | None, *, dmax: int = 0,
-               fock: tuple | None = None, rng=None):
-    """Subspace of the pair arm: (a, b), (b, a), (a, a), (b, b) of every recovered shot, the
-    carried determinants and HF. ``dmax`` > 0 caps the dimension by dropping sample determinants
-    at random (an exchange pair at a time). ``fock`` = (h1, eri, fmax): determinant-level Fock
-    singles of the carried determinants, at most fmax * (sample determinants), each replacing a
-    dropped sample determinant so the dimension stays. Returns (a, b, codes, info), codes index
-    DET_ORIGINS (kept = carried / HF, fock, sample)."""
+    # Fock candidates (absent from the carried set); each string of a candidate gets its squared
+    # first-order amplitude as predicted weight
+    ga = gb = empty
+    gs = np.empty(0)
+    if fock is not None:
+        ints, norb, cap = fock
+        ga, gb, gs, info["fock_info"] = fock_candidates(carry.a, carry.b, carry.c2, ka, kb, cap,
+                                                         ints, norb, closure="none")
+    fsum = (_string_sums(ga, gs * gs), _string_sums(gb, gs * gs))
+
+    # per spin: the subspace's strings (CR quota + the rest by predicted weight) and their weights
+    pools, codes_s, w_pools = [], [], []
+    for spin, (ref, refw) in enumerate(carry.spin_strings()):
+        ref = np.asarray(ref)
+        fu, fw = fsum[spin]
+        s_carry = par.unique(ka if spin == 0 else kb)
+        old_or_kept = np.union1d(ref, s_carry)
+        cr = np.setdiff1d(np.asarray(cr_strings[spin], dtype=np.int64), old_or_kept)
+        cand = np.setdiff1d(np.union1d(old_or_kept, fu), cr)
+        if smax:
+            w_cand = _lookup(ref, refw, cand) + _lookup(fu, fw, cand)
+            w_cand[cand == hf[spin]] = np.inf
+            free = max(int(smax) - cr.size, 1)
+            pick = np.flatnonzero(w_cand > 0)
+            pick = pick[np.argsort(-w_cand[pick], kind="stable")[:free]]
+            chosen = np.sort(cand[pick])
+        else:
+            chosen = cand
+        pool = np.unique(np.concatenate([chosen, cr]))
+        w = _lookup(ref, refw, pool) + _lookup(fu, fw, pool)
+        if floor is not None:
+            fs, fp = (np.asarray(x) for x in floor[spin])
+            w = w + lam[spin] * _lookup(fs, fp, pool)
+        pools.append(pool)
+        w_pools.append(w)
+        codes_s.append((cr, ref))
+    pool_a, pool_b = pools
+
+    # carried determinants within the chosen strings
+    ok = _member(pool_a, ka) & _member(pool_b, kb)
+    info["kept_dropped"] = int((~ok).sum())
+    ka, kb = ka[ok], kb[ok]
+    info["kept"] = int(ka.size)
+    for spin, (cr, ref) in enumerate(codes_s):
+        pool = pools[spin]
+        s_kept = par.unique(ka if spin == 0 else kb)
+        old = _member(ref, pool)
+        code = np.where(_member(s_kept, pool), 0,
+                        np.where(_member(cr, pool), 3, np.where(old, 1, 2)))
+        codes_s[spin] = code.astype(np.int8)
+    info["n_strings"] = int(pool_a.size + pool_b.size)
+    info["n_strings_ab"] = (int(pool_a.size), int(pool_b.size))
+    for name, code in (("n_kept_strings", 0), ("n_cr", 3), ("n_old", 1), ("n_fock_strings", 2)):
+        info[name] = int(sum((c == code).sum() for c in codes_s))
+
+    # Fock determinants within the chosen strings
+    fa = fb = empty
+    if fock is not None:
+        ok = _member(pool_a, ga) & _member(pool_b, gb)
+        fa, fb, taken = _take_ordered(ga[ok], gb[ok], gs[ok], cap)
+        info["fock"] = int(fa.size)
+        info["fock_info"].update(n_allowed=int(ok.sum()),
+                                 smax=float(taken[0]) if taken.size else 0.0,
+                                 smin=float(taken[-1]) if taken.size else 0.0)
+
+    # pairs by predicted weight (+ lambda * p)
+    info["n_weighted"] = int(sum((w > 0).sum() for w in w_pools))
+    present_a = np.concatenate([ka, fa])
+    present_b = np.concatenate([kb, fb])
+    excl = par.unique(par.searchsorted(pool_a, present_a).astype(np.int64) * np.int64(pool_b.size)
+                      + par.searchsorted(pool_b, present_b))
+    i, j = topk_pairs_ordered(w_pools[0], w_pools[1], int(dim) - int(present_a.size), excl)
+    info["pairs"] = int(i.size)
+    is_cr_a, is_cr_b = codes_s[0] == 3, codes_s[1] == 3
+    codes = np.concatenate([np.zeros(ka.size, np.int8), np.ones(fa.size, np.int8),
+                            np.where(is_cr_a[i] | is_cr_b[j], 3, 2).astype(np.int8)])
+    info["spin_strings"] = tuple((pools[s], codes_s[s], w_pools[s]) for s in range(2))
+    return (np.concatenate([present_a, pool_a[i]]), np.concatenate([present_b, pool_b[j]]), codes,
+            info)
+
+
+# ── pair: products of the recovered shots ────────────────────────────────────
+
+def pair_basis(bitstrings_post, norb: int, n_elec, carry: GdbCarry | None, *, dmax: int = 0,
+               fock: tuple | None = None, rng=None, closure: str = "2x2"):
+    """Subspace of the pair arm: the products of every recovered shot (a, b) under the closure
+    ((a, b), (b, a), (a, a), (b, b) for "2x2"; (a, b), (b, a) for "swap"; (a, b) for "none"), the
+    carried determinants and HF (``n_elec`` = (N_alpha, N_beta) or one number for both).
+    ``dmax`` > 0 caps the dimension by dropping sample determinants at random (an exchange pair at
+    a time unless closure is "none"). ``fock`` = (ints, fmax), ints as in fock_candidates:
+    determinant-level Fock singles of the carried determinants, at most fmax * (sample
+    determinants), each replacing a dropped sample determinant so the dimension stays. Returns
+    (a, b, codes, info), codes index DET_ORIGINS (kept = carried / HF, fock, sample)."""
+    n_a, n_b = _electrons(n_elec)
+    if closure != "none" and n_a != n_b:
+        raise ValueError(f"closure {closure!r} needs N_alpha = N_beta (got {n_a}, {n_b})")
     alpha, beta = spin_halves(np.asarray(bitstrings_post), norb)
-    sa, sb = unique_dets(np.concatenate([alpha, beta, alpha, beta]),
-                         np.concatenate([beta, alpha, alpha, beta]))
-    hf = np.int64((1 << n_elec) - 1)
+    if closure == "2x2":
+        sa, sb = unique_dets(np.concatenate([alpha, beta, alpha, beta]),
+                             np.concatenate([beta, alpha, alpha, beta]))
+    elif closure == "swap":
+        sa, sb = unique_dets(np.concatenate([alpha, beta]), np.concatenate([beta, alpha]))
+    else:
+        sa, sb = unique_dets(alpha, beta)
+    hf_a, hf_b = np.int64((1 << n_a) - 1), np.int64((1 << n_b) - 1)
     ca = cb = np.empty(0, dtype=np.int64)
     if carry is not None:
         ca, cb = carry.a, carry.b
-    fixed_a, fixed_b = unique_dets(np.concatenate([ca, [hf]]), np.concatenate([cb, [hf]]))
+    fixed_a, fixed_b = unique_dets(np.concatenate([ca, [hf_a]]), np.concatenate([cb, [hf_b]]))
     # sample-only determinants (not carried, not HF)
     u = par.unique(sa, sb, fixed_a, fixed_b)
     fk = par.sort(_keys(fixed_a, fixed_b, u))
@@ -776,6 +1154,9 @@ def pair_basis(bitstrings_post, norb: int, n_elec: int, carry: GdbCarry | None, 
         # remove at least n_drop sample determinants (an exchange pair at a time)
         if n_drop <= 0:
             return xa, xb
+        if closure == "none":
+            keep = rng.permutation(xa.size)[n_drop:]
+            return xa[keep], xb[keep]
         ua, ub = _unordered(xa, xb)
         uu = par.unique(ua, ub)
         keys = par.unique(_keys(ua, ub, uu))
@@ -790,10 +1171,11 @@ def pair_basis(bitstrings_post, norb: int, n_elec: int, carry: GdbCarry | None, 
         sa, sb = drop(sa, sb, int(fixed_a.size + sa.size - dmax))
     fa = fb = np.empty(0, dtype=np.int64)
     if fock is not None and carry is not None:
-        h1, eri, fmax = fock
+        ints, fmax = fock
         fa, fb, finfo = det_fock_inject(carry.a, carry.b, carry.c2,
                                         np.concatenate([fixed_a, sa]), np.concatenate([fixed_b, sb]),
-                                        int(fmax * sa.size), h1, eri, norb)
+                                        int(fmax * sa.size), ints, norb,
+                                        closure="none" if closure == "none" else "swap")
         info["fock"] = int(fa.size)
         info["fock_info"] = finfo
         sa, sb = drop(sa, sb, int(fa.size))

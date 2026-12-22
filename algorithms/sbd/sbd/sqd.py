@@ -1275,7 +1275,8 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
                                           np.union1d(carry.strings, kept_strings), n_new, rng)
         fock = None
         if cfg.fock == "det":
-            fock = (h1, eri, norb, int(cfg.fmax * (int(sqd_dim) - carry.a.size)))
+            fock = (gdb_basis.fock_integrals(h1, eri), norb,
+                    int(cfg.fmax * (int(sqd_dim) - carry.a.size)))
         da, db, codes, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, lam,
                                                    floor=(u_rec, p_rec), fock=fock, smax=cfg.smax)
         string_info = info["strings"]
@@ -1289,7 +1290,7 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
                   f"CR {info['n_cr']} of {n_new}; "
                   f"weighted {info['n_weighted']}, lambda {lam:.3e})")
     else:
-        fock = (h1, eri, cfg.fmax) if cfg.fock == "det" else None
+        fock = (gdb_basis.fock_integrals(h1, eri), cfg.fmax) if cfg.fock == "det" else None
         da, db, codes, info = gdb_basis.pair_basis(bitstrings_post, norb, num_elec, carry,
                                                    dmax=cfg.dmax, fock=fock, rng=rng)
         string_info = None

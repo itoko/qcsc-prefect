@@ -80,7 +80,7 @@ def test_gdb_basis_same_with_threads(monkeypatch, tmp_path):
         info = gb.make_carry(paths, norb, 0.5, tmp_path / f"carry_{tag}.npz", origin=origin)
         carry = gb.load_carry(tmp_path / f"carry_{tag}.npz")
         da, db, codes, tinfo = gb.trim_basis(carry, 40000, nel, s[-5:], 1e-3, floor=(s, w * 1e-3),
-                                             fock=(h1, eri, norb, 5000), smax=150)
+                                             fock=((h1, eri), norb, 5000), smax=150)
         gb.write_dets(tmp_path / f"dets_{tag}.bin", da, db)
         return carry, (da, db, codes), info, (tmp_path / f"dets_{tag}.bin").read_bytes()
 
