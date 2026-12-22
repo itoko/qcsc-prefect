@@ -28,9 +28,9 @@ These files are consumed by the Prefect integration block to construct a corresp
 
 ## General determinant basis (`main_gdb.cc`)
 
-`main_gdb.cc` runs `sbd::gdb::diag` on an explicit determinant list (the solver block's `basis="gdb"`,
-RHF integrals). Input `--detfile` (default `dets.bin`): rows of two little-endian uint64
-words (lo, hi) of a 128-bit value whose bit 2p is alpha orbital p and bit 2p+1 is beta orbital p, in
+`main_gdb.cc` runs `sbd::gdb::diag` on an explicit determinant list (the solver block's `basis="gdb"`;
+RHF integrals, or with `-D_UHF` the unrestricted ones, below). Input `--detfile` (default
+`dets.bin`): rows of two little-endian uint64 words (lo, hi) of a 128-bit value whose bit 2p is alpha orbital p and bit 2p+1 is beta orbital p, in
 any order for one process (sorted and deduplicated by the solver). Pass `--bit_length 64`: with the
 default 20 a determinant takes ceil(2 NORB / 20) words instead of ceil(2 NORB / 64). It writes the
 same files as the RHF `main.cc` (`davidson_energy.txt`, `occ_a/b.txt`, `rdm1_a/b.txt`, spin-summed
@@ -38,6 +38,17 @@ same files as the RHF `main.cc` (`davidson_energy.txt`, `occ_a/b.txt`, `rdm1_a/b
 vector `<savename>00000r.bin` of every rank r (`sbd::SaveWavefunction`: n, words per row, rows,
 coefficients) and an empty `carryover.bin`. Build: `build_sbd_gpu_gdb.sh` (ROQUO:
 `sbatch build_sbd_gpu_gdb.sbatch`) -> `diag-gpu_gdb_rhf`; it applies `patches/sbd-gdb-large.patch`.
+
+Unrestricted integrals: `UHF=1 ./build_sbd_gpu_gdb.sh` (ROQUO: `sbatch --export=ALL,UHF=1
+build_sbd_gpu_gdb.sbatch`) -> `diag-gpu_gdb_uhf`, the solver of a block with `basis="gdb"` and
+`method="uhf"` (executable key `sbd_diag_gpu_uhf_gdb`; `create_blocks.py --sbd-executable-gdb-uhf`).
+It reads the interleaved spin-orbital FCIDUMP of the UHF `main.cc` build, takes N_alpha and N_beta
+from `NELEC` and `MS2` (the determinants must all be in that sector), starts Davidson from the HF
+determinant of the lowest N_alpha alpha and N_beta beta orbitals, and writes `rdm2_aa/ab/bb.txt`
+instead of `rdm2.txt`. It writes no `spin_square.txt`: with distinct alpha and beta orbitals <S^2>
+needs their overlap, so the flow computes it from the RDMs and `ElectronicProperties.ab_overlap`
+(`qcsc_workflow_utility.orbital_opt.spin_square_from_rdms`).
+
 
 Several processes (`--b_comm_size` = number of MPI ranks, `--t_comm_size 1`; the block's
 `gdb_ranks`): rank r reads rows [r n/P, (r+1) n/P) of the file, which must be sorted and free of

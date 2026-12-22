@@ -1,8 +1,15 @@
-// General-determinant-basis (sbd::gdb) solver for the RHF workflow.
+// General-determinant-basis (sbd::gdb) solver.
 //
-// Same output files as main.cc (davidson_energy.txt, occ_a/b.txt, rdm1_a/b.txt, rdm2.txt), so the
-// Python side reads them with the same code, plus
-//   spin_square.txt   <S^2> of the solved state, from the alpha-beta 2-RDM block (--rdm != 0)
+// The default build reads the RHF FCIDUMP; the -D_UHF build reads the interleaved spin-orbital
+// FCIDUMP of main.cc's -D_UHF build (alpha orbital p -> spin-orbital 2p+1, beta -> 2p+2, 1-based;
+// written by qcsc_workflow_utility.uhf_fcidump). N_alpha and N_beta follow from NELEC and MS2.
+//
+// Same output files as main.cc of the same build (davidson_energy.txt, occ_a/b.txt, rdm1_a/b.txt,
+// and rdm2.txt (spin-summed) or, with -D_UHF, rdm2_aa/ab/bb.txt), so the Python side reads them
+// with the same code, plus
+//   spin_square.txt   <S^2> of the solved state, from the alpha-beta 2-RDM block (--rdm != 0;
+//                     default build only: with distinct alpha and beta orbitals it also needs their
+//                     overlap, so the Python side computes it from the RDMs)
 //   gdb_dim.txt       number of determinants diagonalized (after sort/dedup, all ranks)
 //   <savename>00000r.bin  sbd::SaveWavefunction of rank r: [size_t n][size_t W][n*W words][n doubles]
 //   carryover.bin     empty (the determinant carryover is selected on the Python side)
@@ -18,8 +25,9 @@
 // picks the layout: balanced-bra-a (default: every rank owns a contiguous range of alpha strings
 // holding the same number of determinants), equal-bra-a (sbd::redistribution_equal_bra_a: ranges
 // with the same number of alpha strings) or input (keep the contiguous slices). The Davidson start
-// vector is the closed-shell HF determinant (lowest N spin-orbitals) when it is in the basis,
-// otherwise the first determinant of rank 0, or the one given by --initial_determinant_bitstring.
+// vector is the HF determinant (lowest N_alpha alpha and N_beta beta orbitals) when it is in the
+// basis, otherwise the first determinant of rank 0, or the one given by
+// --initial_determinant_bitstring.
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -252,6 +260,7 @@ int main(int argc, char * argv[]) {
 
   int L = 0;
   int N = 0;
+  int MS2 = 0;
   sbd::FCIDump fcidump = sbd::LoadFCIDump(fcidumpfile);
   for(const auto & [key,value] : fcidump.header) {
     if( key == std::string("NORB") ) {
@@ -260,6 +269,17 @@ int main(int argc, char * argv[]) {
     if( key == std::string("NELEC") ) {
       N = std::atoi(value.c_str());
     }
+    if( key == std::string("MS2") ) {
+      MS2 = std::atoi(value.c_str());
+    }
+  }
+  // electrons per spin
+  const int NA = (N + MS2) / 2;
+  const int NB = (N - MS2) / 2;
+  if( (N + MS2) % 2 != 0 || NA < 0 || NB < 0 || NA > L || NB > L ) {
+    std::cerr << "main_gdb: NELEC = " << N << " and MS2 = " << MS2 << " do not fit " << L
+              << " orbitals" << std::endl;
+    MPI_Abort(comm, 2);
   }
   if( 2*L > 128 ) {
     std::cerr << "main_gdb: 2*NORB = " << 2*L << " does not fit the 128-bit input rows" << std::endl;
@@ -325,13 +345,13 @@ int main(int argc, char * argv[]) {
         if( p % 2 == 0 ) na++; else nb++;
       }
     }
-    if( na + nb != N || na != nb ) n_bad++;
+    if( na != NA || nb != NB ) n_bad++;
   }
   MPI_Allreduce(MPI_IN_PLACE, &n_bad, 1, SBD_MPI_SIZE_T, MPI_SUM, comm);
   if( n_bad != 0 ) {
     if( mpi_rank == 0 ) {
       std::cerr << "main_gdb: input has a determinant with the wrong electron count (need "
-                << N/2 << " alpha + " << N/2 << " beta)" << std::endl;
+                << NA << " alpha + " << NB << " beta)" << std::endl;
     }
     MPI_Abort(comm, 2);
   }
@@ -408,11 +428,14 @@ int main(int argc, char * argv[]) {
     }
   }
 
-  // Davidson start: the closed-shell HF determinant (lowest N spin-orbitals) unless one is given.
+  // Davidson start: the HF determinant (lowest NA alpha and NB beta orbitals) unless one is given.
   if( sbd_data.initial_determinant_bitstring.empty() ) {
     std::vector<size_t> hf(n_words, 0);
-    for(size_t p = 0; p < static_cast<size_t>(N); p++) {
-      hf[p / bit_length] |= (static_cast<size_t>(1) << (p % bit_length));
+    for(int s = 0; s < 2; s++) {
+      for(size_t o = 0; o < static_cast<size_t>(s == 0 ? NA : NB); o++) {
+        const size_t p = 2*o + s;
+        hf[p / bit_length] |= (static_cast<size_t>(1) << (p % bit_length));
+      }
     }
     size_t hf_found = std::find(det.begin(), det.end(), hf) != det.end() ? 1 : 0;
     MPI_Allreduce(MPI_IN_PLACE, &hf_found, 1, SBD_MPI_SIZE_T, MPI_SUM, comm);
@@ -465,7 +488,8 @@ int main(int argc, char * argv[]) {
   // RDM layout is the one sbd::tpb uses (shared correlation kernels):
   //   one_p_rdm[s][io + L*jo]                        = <c^dag_{io,s} c_{jo,s}>
   //   two_p_rdm[s+2*t][io + L*jo + L^2*ia + L^3*ja]  = <c^dag_{io,s} c^dag_{jo,t} c_{ja,t} c_{ia,s}>
-  // written exactly as main.cc writes them (rdm1_a/b.txt, spin-summed rdm2.txt in prqs storage).
+  // written exactly as main.cc of the same build writes them (rdm1_a/b.txt, and the spin-summed
+  // rdm2.txt or, with -D_UHF, rdm2_aa/ab/bb.txt, in prqs storage).
   if( sbd_data.do_rdm != 0 ) {
     auto write_rdm1 = [&](const std::string & fn, const std::vector<double> & r1) {
       std::ofstream ofs(fn); ofs.precision(16);
@@ -475,6 +499,23 @@ int main(int argc, char * argv[]) {
     };
     write_rdm1("rdm1_a.txt",  one_p_rdm[0]);
     write_rdm1("rdm1_b.txt",  one_p_rdm[1]);
+#ifdef _UHF
+    {
+      auto write_rdm2 = [&](const std::string & fn, const std::vector<double> & r2) {
+        std::ofstream ofs(fn); ofs.precision(16);
+        for(int i=0; i<L; i++)
+          for(int j=0; j<L; j++)
+            for(int k=0; k<L; k++)
+              for(int l=0; l<L; l++)
+                ofs << r2[i + L*j + L*L*k + static_cast<size_t>(L)*L*L*l] << std::endl;
+      };
+      write_rdm2("rdm2_aa.txt", two_p_rdm[0]);
+      write_rdm2("rdm2_ab.txt", two_p_rdm[2]);
+      write_rdm2("rdm2_bb.txt", two_p_rdm[3]);
+    }
+    std::cout << "Wrote RDM files (do_rdm=" << sbd_data.do_rdm
+              << "): rdm1_a/b.txt, rdm2_aa/ab/bb.txt" << std::endl;
+#else
     {
       std::ofstream ofs("rdm2.txt"); ofs.precision(16);
       for(int i=0; i<L; i++)
@@ -504,6 +545,7 @@ int main(int argc, char * argv[]) {
     }
     std::cout << "Wrote RDM files (do_rdm=" << sbd_data.do_rdm
               << "): rdm1_a/b.txt, rdm2.txt (spin-summed), spin_square.txt" << std::endl;
+#endif
 
     // RDM-contracted energy against the same FCIDUMP (diagnostic, as in main.cc).
     double zerobody = 0.0;

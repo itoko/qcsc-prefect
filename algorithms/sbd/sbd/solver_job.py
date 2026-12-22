@@ -240,8 +240,9 @@ def _build_solver_args(solver: "SBDSolverJob") -> list[str]:
 def _executable_key(solver: "SBDSolverJob") -> str:
     """Derive the HPCProfileBlock executable_map key from backend x method.
 
-    sbd_diag (cpu/fugaku + rhf), sbd_diag_gpu, sbd_diag_uhf, sbd_diag_gpu_uhf. Lets RHF/UHF and
-    any backend coexist as separate binaries without a schema change.
+    sbd_diag (cpu/fugaku + rhf), sbd_diag_gpu, sbd_diag_uhf, sbd_diag_gpu_uhf, and with
+    basis="gdb" the same keys + "_gdb" (sbd_diag_gpu_gdb, sbd_diag_gpu_uhf_gdb, ...). Lets RHF/UHF,
+    both bases and any backend coexist as separate binaries without a schema change.
     """
     key = "sbd_diag"
     if solver.solver_mode == "gpu":
@@ -269,28 +270,38 @@ def _prep_files(
 ) -> None:
     logger = get_run_logger()
 
+    if method == "uhf" and (
+        one_body_tensor_b is None or two_body_tensor_ab is None or two_body_tensor_bb is None
+    ):
+        raise ValueError(
+            "UHF solver requires one_body_tensor_b, two_body_tensor_ab, and "
+            "two_body_tensor_bb (the beta / mixed / beta-beta integral blocks)."
+        )
+
     if dets is not None:
-        # General determinant basis (closed shell): the RHF FCIDUMP and the (alpha, beta) list.
+        # General determinant basis: the FCIDUMP of the method (RHF, or the interleaved
+        # spin-orbital one of the -D_UHF build) and the (alpha, beta) list.
         from .gdb_basis import write_dets
 
-        if method != "rhf":
-            raise ValueError("the general-determinant-basis solver supports method='rhf' only")
-        fcidump.from_integrals(str(work_dir / "fcidump.txt"), one_body_tensor, two_body_tensor,
-                               norb, nelec)
+        if method == "uhf":
+            _write_uhf_fcidump(
+                work_dir / "fcidump.txt",
+                h1_a=one_body_tensor,
+                h1_b=one_body_tensor_b,
+                h2_aa=two_body_tensor,
+                h2_ab=two_body_tensor_ab,
+                h2_bb=two_body_tensor_bb,
+                norb=norb,
+                nelec=nelec,
+            )
+        else:
+            fcidump.from_integrals(str(work_dir / "fcidump.txt"), one_body_tensor,
+                                   two_body_tensor, norb, nelec)
         n = write_dets(work_dir / "dets.bin", dets[0], dets[1])
         logger.debug("Wrote dets.bin (%d determinants).", n)
         return
 
     if method == "uhf":
-        if (
-            one_body_tensor_b is None
-            or two_body_tensor_ab is None
-            or two_body_tensor_bb is None
-        ):
-            raise ValueError(
-                "UHF solver requires one_body_tensor_b, two_body_tensor_ab, and "
-                "two_body_tensor_bb (the beta / mixed / beta-beta integral blocks)."
-            )
         # Interleaved-spin-orbital FCIDUMP for the -D_UHF binary (NOT PySCF four-block format).
         logger.debug("Writing UHF fcidump.txt file.")
         _write_uhf_fcidump(
@@ -361,10 +372,12 @@ def _read_rdm_file(path: Path, norb: int, rank: int) -> np.ndarray | None:
     return flat.reshape(shape)
 
 
-def _read_files_gdb(*, work_dir: Path, norb: int, do_rdm: int = 0) -> SBDResult:
-    """Outputs of native/main_gdb.cc: those of the RHF TPB build plus the dimension, <S^2> and the
-    path of the solved vector."""
-    result = _read_files(work_dir=work_dir, norb=norb, method="rhf", do_rdm=do_rdm)
+def _read_files_gdb(
+    *, work_dir: Path, norb: int, method: str = "rhf", do_rdm: int = 0
+) -> SBDResult:
+    """Outputs of native/main_gdb.cc: those of the TPB build of the same method plus the
+    dimension, <S^2> (restricted build only) and the path of the solved vector."""
+    result = _read_files(work_dir=work_dir, norb=norb, method=method, do_rdm=do_rdm)
     s2_path = work_dir / "spin_square.txt"
     wfs = sorted(str(f) for f in work_dir.glob("wf[0-9][0-9][0-9][0-9][0-9][0-9].bin"))
     return dataclasses.replace(
@@ -570,8 +583,8 @@ class SBDSolverJob(Block):
         title="Basis",
         description=(
             "'tpb' (default): the subspace is the alpha-string x beta-string product (sbd::tpb). "
-            "'gdb': an explicit determinant list (sbd::gdb, native/main_gdb.cc; RHF only), given "
-            "to run() as dets=(alpha, beta)."
+            "'gdb': an explicit determinant list (sbd::gdb, native/main_gdb.cc; with method 'uhf' "
+            "its -D_UHF build), given to run() as dets=(alpha, beta)."
         ),
     )
     gdb_ranks: int = Field(
@@ -612,8 +625,8 @@ class SBDSolverJob(Block):
         ``one_body_tensor_b`` / ``two_body_tensor_ab`` / ``two_body_tensor_bb`` and ``ci_strings``
         holds genuinely distinct alpha and beta determinant lists.
 
-        ``basis == "gdb"`` diagonalizes the determinants ``dets`` = (alpha, beta) instead;
-        ``ci_strings`` is then only used for the log line.
+        ``basis == "gdb"`` diagonalizes the determinants ``dets`` = (alpha, beta) instead (with
+        the integral blocks of ``method``); ``ci_strings`` is then only used for the log line.
         """
         if (self.basis == "gdb") != (dets is not None):
             raise ValueError(f"basis={self.basis!r} needs dets=(alpha, beta) exactly when 'gdb'")
@@ -729,5 +742,6 @@ async def _run_sbd_inner(
         raise RuntimeError(f"SBDSolverJob failed: exit_status={result.exit_status}")
 
     if getattr(solver, "basis", "tpb") == "gdb":
-        return _read_files_gdb(work_dir=job_work_dir, norb=norb, do_rdm=solver.do_rdm)
+        return _read_files_gdb(work_dir=job_work_dir, norb=norb, method=solver.method,
+                               do_rdm=solver.do_rdm)
     return _read_files(work_dir=job_work_dir, norb=norb, method=solver.method, do_rdm=solver.do_rdm)

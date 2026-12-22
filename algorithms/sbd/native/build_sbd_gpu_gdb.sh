@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Build the general-determinant-basis GPU solver diag-gpu_gdb_rhf from main_gdb.cc (sbd::gdb, RHF
-# integrals; the closed-shell SBD_BASIS=gdb path of the flow). Same compiler and flags as
-# build_sbd_gpu.sh; writes only diag-gpu_gdb_rhf, so the TPB binaries are never touched.
+# integrals; the SBD_BASIS=gdb path of the flow). Same compiler and flags as build_sbd_gpu.sh;
+# writes only diag-gpu_gdb_rhf, so the TPB binaries are never touched.
+#
+# UHF=1 builds the unrestricted solver diag-gpu_gdb_uhf instead (adds -D_UHF, which selects the
+# _UHF integrals; it reads the interleaved spin-orbital FCIDUMP and writes rdm2_aa/ab/bb.txt).
 #
 # SBD_DIR: an sbd checkout (default ./sbd). SBD_COMMIT (optional): refuse to build from another
 # commit. patches/sbd-gdb-large.patch is applied to the checkout (idempotent): size_t determinant
@@ -12,6 +15,7 @@
 #
 # CPU build of the same program (no CUDA; e.g. for the several-process tests):
 #   CCFLAGS="-std=c++17 -mp -fast" OUTBIN=diag-cpu_gdb_rhf ./build_sbd_gpu_gdb.sh
+#   UHF=1 CCFLAGS="-std=c++17 -mp -fast" OUTBIN=diag-cpu_gdb_uhf ./build_sbd_gpu_gdb.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +25,10 @@ SBD_DIR="${SBD_DIR:-${SCRIPT_DIR}/sbd}"
 CCCOM="${CCCOM:-mpic++}"
 CCFLAGS="${CCFLAGS:--std=c++17 -mp -cuda -fast -gpu=mem:unified -DSBD_THRUST}"
 SYSLIB="${SYSLIB:--lblas -llapack}"
+if [ "${UHF:-0}" = "1" ]; then
+    CCFLAGS="$CCFLAGS -D_UHF"
+    OUTBIN="${OUTBIN:-diag-gpu_gdb_uhf}"
+fi
 OUTBIN="${OUTBIN:-diag-gpu_gdb_rhf}"
 
 if ! command -v "$CCCOM" >/dev/null 2>&1; then

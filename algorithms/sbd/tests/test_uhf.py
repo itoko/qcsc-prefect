@@ -134,15 +134,21 @@ def test_executable_key_matrix():
     from sbd.solver_job import _executable_key
 
     class _S:
-        def __init__(self, mode, method):
+        def __init__(self, mode, method, basis="tpb"):
             self.solver_mode = mode
             self.method = method
+            self.basis = basis
 
     assert _executable_key(_S("cpu", "rhf")) == "sbd_diag"
     assert _executable_key(_S("fugaku", "rhf")) == "sbd_diag"
     assert _executable_key(_S("cpu", "uhf")) == "sbd_diag_uhf"
     assert _executable_key(_S("gpu", "rhf")) == "sbd_diag_gpu"
     assert _executable_key(_S("gpu", "uhf")) == "sbd_diag_gpu_uhf"
+    # the general determinant basis: the keys create_blocks.py registers
+    assert _executable_key(_S("cpu", "rhf", "gdb")) == "sbd_diag_gdb"
+    assert _executable_key(_S("gpu", "rhf", "gdb")) == "sbd_diag_gpu_gdb"
+    assert _executable_key(_S("cpu", "uhf", "gdb")) == "sbd_diag_uhf_gdb"
+    assert _executable_key(_S("gpu", "uhf", "gdb")) == "sbd_diag_gpu_uhf_gdb"
 
 
 def test_subsample_open_shell_independent_spins():

@@ -69,7 +69,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--sbd-executable-gdb",
         help="Path to the general-determinant-basis binary (native/main_gdb.cc). Required when "
-             "--basis gdb.",
+             "--basis gdb with --method rhf.",
+    )
+    parser.add_argument(
+        "--sbd-executable-gdb-uhf",
+        help="Path to the -D_UHF build of the general-determinant-basis binary "
+             "(`UHF=1 ./build_sbd_gpu_gdb.sh`). Required when --basis gdb with --method uhf.",
     )
 
     parser.add_argument("--launcher")
@@ -137,8 +142,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--basis",
         choices=["tpb", "gdb"],
-        help="Solver basis: tpb (alpha x beta string product, default) or gdb (determinant list, "
-             "RHF only; set SBD_BASIS=gdb for the flow too).",
+        help="Solver basis: tpb (alpha x beta string product, default) or gdb (determinant list; "
+             "set SBD_BASIS=gdb for the flow too).",
     )
     parser.add_argument(
         "--gdb-ranks", type=int,
@@ -360,6 +365,7 @@ def _env_values() -> dict[str, Any]:
         "sbd_executable": env_first_str("SBD_EXECUTABLE"),
         "sbd_executable_uhf": env_first_str("SBD_EXECUTABLE_UHF"),
         "sbd_executable_gdb": env_first_str("SBD_EXECUTABLE_GDB"),
+        "sbd_executable_gdb_uhf": env_first_str("SBD_EXECUTABLE_GDB_UHF"),
         "launcher": env_first_str("SBD_LAUNCHER", "MIYABI_LAUNCHER", "FUGAKU_LAUNCHER"),
         "walltime": env_first_str("SBD_WALLTIME", "MIYABI_WALLTIME", "FUGAKU_WALLTIME"),
         "mem": env_first_str("SBD_MEM", "MIYABI_MEM", "FUGAKU_MEM"),
@@ -529,6 +535,11 @@ def main() -> None:
         args.sbd_executable_gdb,
         config.get("sbd_executable_gdb"),
         env.get("sbd_executable_gdb"),
+    )
+    sbd_executable_gdb_uhf = _pick_value(
+        args.sbd_executable_gdb_uhf,
+        config.get("sbd_executable_gdb_uhf"),
+        env.get("sbd_executable_gdb_uhf"),
     )
 
     if is_miyabi:
@@ -745,16 +756,23 @@ def main() -> None:
         args.sqd_options_json, config.get("sqd_options_json"), env.get("sqd_options_json")
     )
 
-    # Derive executable keys from backend x method, matching SBDSolverJob._executable_key:
-    # sbd_diag (cpu/fugaku+rhf), sbd_diag_gpu, sbd_diag_uhf, sbd_diag_gpu_uhf.
+    # Derive executable keys from backend x method x basis, matching SBDSolverJob._executable_key:
+    # sbd_diag (cpu/fugaku+rhf), sbd_diag_gpu, sbd_diag_uhf, sbd_diag_gpu_uhf, and + "_gdb".
     backend_suffix = "_gpu" if solver_mode == "gpu" else ""
     rhf_key = f"sbd_diag{backend_suffix}"
     uhf_key = f"sbd_diag{backend_suffix}_uhf"
     gdb_key = f"sbd_diag{backend_suffix}_gdb"
+    uhf_gdb_key = f"sbd_diag{backend_suffix}_uhf_gdb"
     active_key = uhf_key if method == "uhf" else rhf_key
-    if basis == "gdb":
-        if method != "rhf":
-            raise RuntimeError("basis='gdb' supports method='rhf' only")
+    if basis == "gdb" and method == "uhf":
+        if not sbd_executable_gdb_uhf:
+            raise RuntimeError(
+                "basis='gdb' with method='uhf' requires the -D_UHF general-determinant-basis "
+                "binary: set 'sbd_executable_gdb_uhf' in --config, --sbd-executable-gdb-uhf, or "
+                "SBD_EXECUTABLE_GDB_UHF (build it with `UHF=1 ./build_sbd_gpu_gdb.sh`)."
+            )
+        active_key = uhf_gdb_key
+    elif basis == "gdb":
         if not sbd_executable_gdb:
             raise RuntimeError(
                 "basis='gdb' requires the general-determinant-basis binary: set "
@@ -762,7 +780,7 @@ def main() -> None:
             )
         active_key = gdb_key
 
-    if method == "uhf" and not sbd_executable_uhf:
+    if method == "uhf" and basis == "tpb" and not sbd_executable_uhf:
         raise RuntimeError(
             "method='uhf' requires the UHF binary path: set 'sbd_executable_uhf' in --config, "
             "--sbd-executable-uhf, or SBD_EXECUTABLE_UHF (build it with `UHF=1 ./build_sbd_*.sh`)."
@@ -800,6 +818,10 @@ def main() -> None:
         executable_map[uhf_key] = str(Path(str(sbd_executable_uhf)).expanduser().resolve())
     if sbd_executable_gdb:
         executable_map[gdb_key] = str(Path(str(sbd_executable_gdb)).expanduser().resolve())
+    if sbd_executable_gdb_uhf:
+        executable_map[uhf_gdb_key] = str(
+            Path(str(sbd_executable_gdb_uhf)).expanduser().resolve()
+        )
 
     if is_local:
         HPCProfileBlock(
