@@ -49,6 +49,12 @@ instead of `rdm2.txt`. It writes no `spin_square.txt`: with distinct alpha and b
 needs their overlap, so the flow computes it from the RDMs and `ElectronicProperties.ab_overlap`
 (`qcsc_workflow_utility.orbital_opt.spin_square_from_rdms`).
 
+The subspace side (`sbd/gdb_basis.py`): with N_alpha = N_beta the subspaces are closed under alpha <->
+beta exchange by default (`GDB_CLOSURE=swap` for the trim arm, `2x2` for the pair arm), which with the
+same alpha and beta integrals reproduces the restricted path; `GDB_CLOSURE=none` (the default, and the
+only choice, for N_alpha != N_beta) keeps and weights alpha and beta strings separately (with
+`GDB_SMAX` and the configuration-recovery quota per spin). The determinant-level Fock singles
+(`GDB_FOCK=det`) use the Fock matrix of each spin from the unrestricted integrals.
 
 Several processes (`--b_comm_size` = number of MPI ranks, `--t_comm_size 1`; the block's
 `gdb_ranks`): rank r reads rows [r n/P, (r+1) n/P) of the file, which must be sorted and free of

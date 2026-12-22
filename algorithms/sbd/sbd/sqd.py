@@ -301,13 +301,11 @@ def walker_sqd(
     logger = get_run_logger()
     davidson_solver = SBDSolverJob.load(solver_block_name)
 
-    # General determinant basis (SBD_BASIS=gdb, closed shell only; sbd/gdb_basis.py): the subspace
-    # is a determinant list, and the determinants carried to the next solve live in a file
-    # (gdb_carry: the previous trial's best one, or None for the first solve).
+    # General determinant basis (SBD_BASIS=gdb; sbd/gdb_basis.py): the subspace is a determinant
+    # list, and the determinants carried to the next solve live in a file (gdb_carry: the previous
+    # trial's best one, or None for the first solve).
     _gdb_cfg = None
     if gdb_basis.gdb_enabled():
-        if elec_props.unrestricted:
-            raise ValueError("SBD_BASIS=gdb supports the closed-shell (RHF) path only")
         if getattr(davidson_solver, "basis", "tpb") != "gdb":
             raise ValueError("SBD_BASIS=gdb needs a solver block with basis='gdb'")
         _gdb_cfg = gdb_basis.gdb_config()
@@ -795,7 +793,21 @@ def walker_sqd(
         occ_b_accum = np.zeros(norb, dtype=np.float64)
 
         for batch in range(n_batches):
-            if elec_props.unrestricted:
+            if _gdb_cfg is not None:
+                sbd_result, this_carryover, this_net_dim = _gdb_solve(
+                    _gdb_cfg, davidson_solver, gdb_carry, _gdb_files,
+                    bitstrings_post=bitstrings_post, probs_post=probs_post, carryover=carryover,
+                    sqd_dim=sqd_dim, norb=norb, num_elec=(num_elec_a, num_elec_b),
+                    elec_props=elec_props, rng=walker_rng, seed_cisd=seed_cisd,
+                    seed_budget_frac=seed_budget_frac, recomb_boost=recomb_boost,
+                    recomb_max_parents=recomb_max_parents, trial_index=trial_index,
+                    walker_index=walker_index, recovery_step=recovery_step,
+                    n_recovery_steps=n_recovery_steps, batch=batch, logger=logger,
+                )
+                # the subspace is not a string product: no alphadets, so the in-process
+                # re-diagonalizations (OO_RESOLVE / OO_CHECK) skip
+                this_save_kwargs = {}
+            elif elec_props.unrestricted:
                 ci_a, ci_b = subsample_open_shell(
                     bitstring_matrix=bitstrings_post,
                     probabilities=probs_post,
@@ -837,20 +849,6 @@ def walker_sqd(
                 )
                 this_net_dim = int(len(ci_a) * len(ci_b))
                 this_save_kwargs = dict(alphadets=ci_a, betadets=ci_b)
-            elif _gdb_cfg is not None:
-                sbd_result, this_carryover, this_net_dim = _gdb_solve(
-                    _gdb_cfg, davidson_solver, gdb_carry, _gdb_files,
-                    bitstrings_post=bitstrings_post, probs_post=probs_post, carryover=carryover,
-                    sqd_dim=sqd_dim, norb=norb, num_elec=num_elec_a, elec_props=elec_props,
-                    rng=walker_rng, seed_cisd=seed_cisd, seed_budget_frac=seed_budget_frac,
-                    recomb_boost=recomb_boost, recomb_max_parents=recomb_max_parents,
-                    trial_index=trial_index, walker_index=walker_index,
-                    recovery_step=recovery_step, n_recovery_steps=n_recovery_steps,
-                    batch=batch, logger=logger,
-                )
-                # the subspace is not a string product: no alphadets, so the in-process
-                # re-diagonalizations (OO_RESOLVE / OO_CHECK) skip
-                this_save_kwargs = {}
             else:
                 ci_strings = subsample_close_shell(
                     bitstring_matrix=bitstrings_post,
@@ -1240,26 +1238,54 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
                sqd_dim, norb, num_elec, elec_props, rng, seed_cisd, seed_budget_frac, recomb_boost,
                recomb_max_parents, trial_index, walker_index, recovery_step, n_recovery_steps,
                batch, logger):
-    """One closed-shell solve in the general determinant basis (SBD_BASIS=gdb; sbd/gdb_basis.py).
+    """One solve in the general determinant basis (SBD_BASIS=gdb; sbd/gdb_basis.py).
 
     Builds the determinant list from the carried determinants (``carry_path``, None for the first
     solve) and this step's recovered shots, diagonalizes it, writes the carried determinants for the
     next solve (recorded in ``files``) and removes the solver's determinant / vector files.
-    Returns (SBDResult with gdb_carry_path, carryover rows = strings by weight, dimension)."""
+    ``num_elec`` = (N_alpha, N_beta); unrestricted integrals (elec_props.unrestricted) go to the
+    solver as their alpha / beta blocks. Returns (SBDResult with gdb_carry_path, carryover rows =
+    strings by weight (both spins side by side for unrestricted integrals), dimension)."""
     import math
 
     t0 = perf_counter()
+    num_a, num_b = num_elec
+    closure = gdb_basis.resolve_closure(cfg, num_a, num_b)
+    unrestricted = bool(elec_props.unrestricted)
     carry = gdb_basis.load_carry(carry_path) if carry_path else None
     h1 = np.asarray(elec_props.one_body_tensor)
     eri = np.asarray(elec_props.two_body_tensor)
+    if unrestricted:
+        ints = (h1, np.asarray(elec_props.one_body_tensor_b), eri,
+                np.asarray(elec_props.two_body_tensor_ab),
+                np.asarray(elec_props.two_body_tensor_bb))
+        carry_rows_b = carryover[:, :norb]
+        carry_rows_a = carryover[:, norb:] if carryover.shape[1] >= 2 * norb else carry_rows_b
+    else:
+        ints = gdb_basis.fock_integrals(h1, eri)
     step = recovery_step + 1
-    if cfg.cr == "trim" and carry is None:
+    sub_kw = dict(seed_cisd=seed_cisd, seed_budget_frac=seed_budget_frac,
+                  recomb_boost=recomb_boost, recomb_max_parents=recomb_max_parents)
+    spin_strings = None
+    if cfg.cr == "trim" and carry is None and closure == "none":
+        # first solve: the product of the alpha and beta string lists the TPB path draws
+        ci_a, ci_b = subsample_open_shell(
+            bitstring_matrix=bitstrings_post, probabilities=probs_post,
+            carryover_a=carry_rows_a if unrestricted else carryover,
+            carryover_b=carry_rows_b if unrestricted else carryover, subspace_dim=sqd_dim,
+            norb=norb, num_elec_a=num_a, num_elec_b=num_b, rng=rng, **sub_kw,
+        )
+        ci_a, ci_b = np.asarray(ci_a, dtype=np.int64), np.asarray(ci_b, dtype=np.int64)
+        da, db = np.repeat(ci_a, ci_b.size), np.tile(ci_b, ci_a.size)
+        codes = np.full(da.size, 2, np.int8)
+        string_info = None
+        detail = f"product of {ci_a.size} x {ci_b.size} strings"
+    elif cfg.cr == "trim" and carry is None:
         # first solve: the product of the string list the TPB path draws
         ci = subsample_close_shell(
-            bitstring_matrix=bitstrings_post, probabilities=probs_post, carryover=carryover,
-            subspace_dim=sqd_dim, norb=norb, num_elec_a=num_elec, rng=rng, seed_cisd=seed_cisd,
-            seed_budget_frac=seed_budget_frac, recomb_boost=recomb_boost,
-            recomb_max_parents=recomb_max_parents,
+            bitstring_matrix=bitstrings_post, probabilities=probs_post,
+            carryover=np.concatenate([carry_rows_b, carry_rows_a]) if unrestricted else carryover,
+            subspace_dim=sqd_dim, norb=norb, num_elec_a=num_a, rng=rng, **sub_kw,
         )
         ci = np.asarray(ci, dtype=np.int64)
         da, db = np.repeat(ci, ci.size), np.tile(ci, ci.size)
@@ -1267,61 +1293,98 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
         string_info = None
         detail = f"product of {ci.size} strings"
     elif cfg.cr == "trim":
-        kept_strings = gdb_basis.par.unique(carry.a, carry.b)
         n_new = cfg.new_strings if cfg.new_strings >= 0 else math.isqrt(int(sqd_dim))
-        u_rec, p_rec = gdb_basis.recovered_strings(bitstrings_post, probs_post, norb)
-        lam = gdb_basis.weight_scale(u_rec, p_rec, carry.strings, carry.weights)
-        new, _ = gdb_basis.new_cr_strings(u_rec, p_rec, num_elec,
-                                          np.union1d(carry.strings, kept_strings), n_new, rng)
         fock = None
         if cfg.fock == "det":
-            fock = (gdb_basis.fock_integrals(h1, eri), norb,
-                    int(cfg.fmax * (int(sqd_dim) - carry.a.size)))
-        da, db, codes, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, lam,
-                                                   floor=(u_rec, p_rec), fock=fock, smax=cfg.smax)
-        string_info = info["strings"]
+            fock = (ints, norb, int(cfg.fmax * (int(sqd_dim) - carry.a.size)))
+        if closure == "none":
+            # per spin: recovered strings, their weight scale and the new CR strings
+            rec = gdb_basis.recovered_spin_strings(bitstrings_post, probs_post, norb)
+            lam, new = [], []
+            for (u_rec, p_rec), (ref, w), kept, n_el in zip(
+                    rec, carry.spin_strings(), (carry.a, carry.b), num_elec):
+                lam.append(gdb_basis.weight_scale(u_rec, p_rec, ref, w))
+                new.append(gdb_basis.new_cr_strings(
+                    u_rec, p_rec, n_el, np.union1d(ref, gdb_basis.par.unique(kept)), n_new, rng)[0])
+            da, db, codes, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, lam,
+                                                       floor=rec, fock=fock, smax=cfg.smax,
+                                                       closure=closure)
+            spin_strings = info["spin_strings"]
+            string_info = None
+            lam_text = f"lambda {lam[0]:.3e} / {lam[1]:.3e}"
+            n_str = "{} + {}".format(*info["n_strings_ab"])
+            cr_of = f"{n_new} per spin"
+        else:
+            kept_strings = gdb_basis.par.unique(carry.a, carry.b)
+            u_rec, p_rec = gdb_basis.recovered_strings(bitstrings_post, probs_post, norb)
+            lam = gdb_basis.weight_scale(u_rec, p_rec, carry.strings, carry.weights)
+            new, _ = gdb_basis.new_cr_strings(u_rec, p_rec, num_a,
+                                              np.union1d(carry.strings, kept_strings), n_new, rng)
+            da, db, codes, info = gdb_basis.trim_basis(carry, int(sqd_dim), num_elec, new, lam,
+                                                       floor=(u_rec, p_rec), fock=fock,
+                                                       smax=cfg.smax, closure=closure)
+            string_info = info["strings"]
+            lam_text = f"lambda {lam:.3e}"
+            n_str = str(info["n_strings"])
+            cr_of = str(n_new)
         fi = info["fock_info"] or {}
         detail = (f"kept {info['kept']} (dropped {info['kept_dropped']}), fock {info['fock']} "
                   f"(parents {fi.get('n_parents', 0)}, candidates {fi.get('n_candidates', 0)}, "
                   f"absent {fi.get('n_absent', 0)}, within strings {fi.get('n_allowed', 0)}, "
                   f"amplitude {fi.get('smin', 0.0):.3e}..{fi.get('smax', 0.0):.3e}), pairs {info['pairs']}; "
-                  f"strings {info['n_strings']} of max {cfg.smax or 'none'} (kept-det strings "
+                  f"strings {n_str} of max {cfg.smax or 'none'} (kept-det strings "
                   f"{info['n_kept_strings']}, old {info['n_old']}, fock {info['n_fock_strings']}, "
-                  f"CR {info['n_cr']} of {n_new}; "
-                  f"weighted {info['n_weighted']}, lambda {lam:.3e})")
+                  f"CR {info['n_cr']} of {cr_of}; "
+                  f"weighted {info['n_weighted']}, {lam_text})")
     else:
-        fock = (gdb_basis.fock_integrals(h1, eri), cfg.fmax) if cfg.fock == "det" else None
+        fock = (ints, cfg.fmax) if cfg.fock == "det" else None
         da, db, codes, info = gdb_basis.pair_basis(bitstrings_post, norb, num_elec, carry,
-                                                   dmax=cfg.dmax, fock=fock, rng=rng)
+                                                   dmax=cfg.dmax, fock=fock, rng=rng,
+                                                   closure=closure)
         string_info = None
         fi = info["fock_info"] or {}
         detail = (f"sample {info['sample']}, carried {info['carried']}, fock {info['fock']} "
                   f"(parents {fi.get('n_parents', 0)}, absent {fi.get('n_absent', 0)}), "
                   f"dropped {info['dropped']}")
     t_basis = perf_counter() - t0
-    strings = gdb_basis.par.unique(da, db)
-    logger.info("[gdb] trial %d step %d batch %d: %s basis, %d determinants, %d strings (%s; %.1f s)",
-                trial_index, step, batch + 1, cfg.cr, da.size, strings.size, detail, t_basis)
+    if closure == "none":
+        ci_strings = (gdb_basis.par.unique(da), gdb_basis.par.unique(db))
+        n_strings = f"{ci_strings[0].size} + {ci_strings[1].size}"
+    else:
+        strings = gdb_basis.par.unique(da, db)
+        ci_strings = (strings, strings)
+        n_strings = str(strings.size)
+    if closure == "none":
+        detail += "; no exchange closure"
+    logger.info("[gdb] trial %d step %d batch %d: %s basis, %d determinants, %s strings "
+                "(%s; %.1f s)", trial_index, step, batch + 1, cfg.cr, da.size, n_strings, detail,
+                t_basis)
 
+    blocks = {}
+    if unrestricted:
+        blocks = dict(one_body_tensor_b=elec_props.one_body_tensor_b,
+                      two_body_tensor_ab=elec_props.two_body_tensor_ab,
+                      two_body_tensor_bb=elec_props.two_body_tensor_bb)
     sbd_result = asyncio.run(
         davidson_solver.run(
-            ci_strings=(strings, strings),
+            ci_strings=ci_strings,
             one_body_tensor=elec_props.one_body_tensor,
             two_body_tensor=elec_props.two_body_tensor,
             norb=norb,
             nelec=elec_props.num_electrons,
             dets=(da, db),
+            **blocks,
         )
     )
-    origin = dict(a=da, b=db, codes=codes, strings=string_info)
+    del ci_strings
+    origin = dict(a=da, b=db, codes=codes, strings=string_info, spin_strings=spin_strings)
     del da, db
     t1 = perf_counter()
     root = cfg.state_dir or os.path.join(str(davidson_solver.root_dir), "gdb_carry")
     os.makedirs(root, exist_ok=True)
     out = os.path.join(root, f"gdb_carry_t{trial_index:03d}_w{walker_index}_r{step:03d}_b{batch}.npz")
     wf_paths = list(sbd_result.gdb_wf_paths or [sbd_result.gdb_wf_path])
-    cinfo = gdb_basis.make_carry(wf_paths, norb, cfg.rho, out,
-                                 closure="2x2" if cfg.cr == "pair" else "swap", origin=origin)
+    cinfo = gdb_basis.make_carry(wf_paths, norb, cfg.rho, out, closure=closure, origin=origin)
     del origin
     files.append(out)
     job_dir = os.path.dirname(wf_paths[0])
@@ -1330,10 +1393,12 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
             os.remove(path)
         except FileNotFoundError:
             pass
+    n_sol = (f"{cinfo['n_strings_a']} + {cinfo['n_strings_b']}" if closure == "none"
+             else str(cinfo["n_strings"]))
     logger.info("[gdb] trial %d step %d batch %d: solved %d determinants (%d with c != 0), carried %d "
-                "(weight %.6f), %d strings in the solution, <S^2> %s (%.1f s)",
+                "(weight %.6f), %s strings in the solution, <S^2> %s (%.1f s)",
                 trial_index, step, batch + 1, cinfo["dim"], cinfo["nonzero"], cinfo["kept"],
-                cinfo["kept_weight"], cinfo["n_strings"],
+                cinfo["kept_weight"], n_sol,
                 "n/a" if sbd_result.spin_square is None else f"{sbd_result.spin_square:.6f}",
                 perf_counter() - t1)
     ow = cinfo.get("origin") or {}
@@ -1345,7 +1410,15 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
                     "weight, spearman) %s", trial_index, step, batch + 1,
                     "; ".join(f"{k} {n} {pr:.4e} -> {ac:.4e} rho {rho:.3f}"
                               for k, (n, pr, ac, rho) in ow["string"].items()))
-    rows = gdb_basis.bool_rows(cinfo["top_strings"][: math.isqrt(int(sqd_dim))], norb)
+    n_rows = math.isqrt(int(sqd_dim))
+    if unrestricted:
+        top_a = cinfo.get("top_strings_a", cinfo["top_strings"])
+        top_b = cinfo.get("top_strings_b", cinfo["top_strings"])
+        rows = _stack_spin_carryover(carryover_a=gdb_basis.bool_rows(top_a[:n_rows], norb),
+                                     carryover_b=gdb_basis.bool_rows(top_b[:n_rows], norb),
+                                     norb=norb)
+    else:
+        rows = gdb_basis.bool_rows(cinfo["top_strings"][:n_rows], norb)
     sbd_result = dataclasses.replace(sbd_result, gdb_carry_path=out, gdb_wf_path=None,
                                      gdb_wf_paths=None)
     return sbd_result, rows, int(cinfo["dim"])

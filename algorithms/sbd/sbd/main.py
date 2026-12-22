@@ -409,6 +409,14 @@ def riken_sqd_de(
                     i, elec_props.num_orbitals, unrestricted, oo_method,
                     float(_rdm_e), float(_rdm_e) + _nuc, _nuc,
                 )
+                if getattr(best_sbd_result, "gdb_dim", None) is not None and (
+                    getattr(parameters, "oo_resolve_rdms", False)
+                    or int(os.environ.get("OO_CHECK", "0")) == 1
+                ):
+                    logger.info(
+                        "Trial %d: general determinant basis: oo_resolve_rdms / OO_CHECK "
+                        "re-diagonalize a string product and are skipped.", i,
+                    )
 
                 # ── Self-consistent path (oo_resolve_rdms): re-diagonalize the fixed CI subspace
                 # in the rotated basis each orbital step (fresh RDMs) so the gradient is the TRUE
