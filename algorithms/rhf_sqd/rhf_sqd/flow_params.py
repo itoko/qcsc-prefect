@@ -165,6 +165,28 @@ class SamplerParameters(BaseModel):
         ge=1,
     )
 
+    saved_samples: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Sample pools to diagonalize instead of sampling: the raw_samples_*.npz files that a "
+            "device run saved (file://... URIs, local paths, or keys of the s3-sqd block), or "
+            "pools in the same format. One per walker; walkers past the end of the list use the "
+            "first. When set, the quantum source is not loaded. The source's "
+            "quantum_source='saved' with options['saved_samples']."
+        ),
+        title="Saved Sample Pools",
+    )
+
+    allow_pool_mismatch: bool = Field(
+        default=False,
+        description=(
+            "Diagonalize a saved pool whose reference record names another Hamiltonian, sector "
+            "or method (the source's SBD_ALLOW_POOL_MISMATCH=1). The bit count and bit layout "
+            "are always checked."
+        ),
+        title="Allow Pool Mismatch",
+    )
+
 
 class ReferenceParameters(BaseModel):
     """RHF reference settings (the source's environment variables)."""
@@ -396,6 +418,20 @@ class FlowParameters(BaseModel):
     reference: ReferenceParameters = Field(
         default_factory=ReferenceParameters,
         title="Reference Parameters",
+    )
+
+    checkpoint_dir: str | None = Field(
+        default=None,
+        description=(
+            "Directory of the recovery checkpoints, one file per trial and walker "
+            "(ckpt_t<trial>_w<walker>.npz), written after every recovery step. A run with the "
+            "same samples and sampling settings, Hamiltonian, initial occupancies and carryover, "
+            "sqd_dim, n_batches, seed and solver Davidson and carryover settings and extra "
+            "arguments continues from it, reading its samples from the pool the checkpoint names; "
+            "n_recovery_steps may grow but not fall below the completed steps. None disables "
+            "checkpoints. The source's FE4S4_CKPT_DIR."
+        ),
+        title="Checkpoint Directory",
     )
 
     solver_block_ref: str = Field(

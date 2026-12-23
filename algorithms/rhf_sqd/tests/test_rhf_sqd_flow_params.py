@@ -33,6 +33,8 @@ def test_defaults_are_the_source_defaults():
     assert fp.quantum_source == "rhf-sqd-random"
     assert fp.solver_block_ref == "sbd_solver_job/sbd-rhf-solver"
     assert fp.allocation is None
+    assert (fp.sampler.saved_samples, fp.sampler.allow_pool_mismatch) == ([], False)
+    assert fp.checkpoint_dir is None
 
 
 def test_fcidump_is_required():
@@ -47,10 +49,8 @@ def test_fcidump_is_required():
         (FlowParameters, "hci_boost"),
         (FlowParameters, "oo_grad_tol"),
         (FlowParameters, "oo_method"),
-        (FlowParameters, "checkpoint_dir"),
         (CircuitParameters, "use_error_aware_layout"),
         (CircuitParameters, "measure_flip"),
-        (SamplerParameters, "saved_samples"),
         (SamplerParameters, "n_shot_batches"),
         (DEParameters, "num_walker"),  # misspelled
         (ReferenceParameters, "af_groups"),  # UHF only

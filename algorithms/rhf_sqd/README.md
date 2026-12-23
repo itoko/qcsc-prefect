@@ -35,6 +35,7 @@ optimization and the other optional features of the source are not supported yet
 | SBD solver | CPU `diag`: verified against the source (below), and compared with FCI in the full space (`tests/test_rhf_sqd_native.py`, in CI). GPU drivers are used as for any restricted SBD block, but have not been run with this workflow |
 | Quantum source | `random`: verified against the source. `qrmi` with `scheduler = "iqp"`: tested offline with a fake QRMI (`tests/test_rhf_sqd_device_path.py`); not run on hardware with this workflow |
 | HPC target | `local`: verified against the source. Other targets are configured through the solver block as for `uhf-sqd`, but have not been run end to end with this workflow |
+| Saved pools and checkpoints | Tested offline (`tests/test_rhf_sqd_saved_pool.py`); not run on an HPC target with this workflow |
 | Molecules | Closed shell only (`MS2=0`); open shells are refused before any integral is read. Use `uhf-sqd` for open shells |
 
 ## Setup
@@ -99,9 +100,11 @@ The defaults are the source's.
 | `quantum_source` | `rhf-sqd-random` | name of a `QuantumSourceBlock`; a Block shared with another workflow can be named here |
 | `random_seed` | 24 | base of each walker's seed, for random bits and for recovery and subsampling |
 | `sampler.shots` | 100 000 | shots per walker (the source's default of its `sqd_options` variable) |
+| `sampler.saved_samples`, `sampler.allow_pool_mismatch` | none, False | pools to diagonalize instead of sampling, and whether a pool of another reference is accepted; see [Diagonalizing a saved pool](#diagonalizing-a-saved-pool) |
 | `circ_params` | `n_lucj_layers=2`, `ab_stride=4`, `ucj_optimize=True`, reset mitigation, SABRE settings | LUCJ and compilation |
 | `de_params` | 4 walkers, 1 iteration, `randomization_factor=0.2`, `fxc=0.6`, `cr_prob=0.9` | differential evolution |
 | `reference.ccsd_max_cycle` | 200 | CCSD cycle limit |
+| `checkpoint_dir` | None | recovery checkpoints, one file per trial and walker; see [Checkpoints](#checkpoints) |
 | `solver_block_ref` | `sbd_solver_job/sbd-rhf-solver` | must have `integrals="restricted"`; checked at the flow start |
 | `allocation` | None | run every solve of a Slurm solver block as a step of one allocation, as in `uhf-sqd`; see [Solves in one Slurm allocation](../../docs/howto/howto_run_solvers_in_one_allocation_slurm.md) |
 
@@ -115,13 +118,69 @@ determinant is carried over. Pass tighter settings in `[solver]` when converged 
 are needed, for example `block = 30`, `iteration = 60`, `tolerance = 1e-10`, and
 `carryover_type = 1` to carry the high-weight determinants over.
 
-### Device sources
+### Sample pool (device sources)
 
 With a source that runs circuits (`requires_circuit`), reset mitigation is applied as in the
 source, including its fallback to the unmitigated shots when every shot is rejected; the
 telemetry records `shot_retention_rate`, `reset_test_passed_shots` and
-`reset_mitigation_fallback`. The sample pool is not saved yet. With the `random` source no reset
-mitigation is applied.
+`reset_mitigation_fallback`. With the `random` source no pool is written and no reset mitigation
+is applied.
+
+Each device walker then saves its sample pool before any diagonalization: the shots kept after
+reset mitigation, one row per shot, as `raw_samples_t<trial>_w<walker>_<uuid>.npz`. The
+telemetry field `raw_samples_path` records where. A failed save is logged and does not stop the
+run. The format is that of `uhf-sqd` and the source:
+
+| Key | Content |
+|---|---|
+| `packed_bits` | `BitArray.array`, uint8 `(num_shots, ceil(2 norb / 8))` |
+| `num_bits`, `num_shots` | int64 `[1]` |
+| `ref_meta` | 1-element Unicode JSON, at least `<U2048` |
+
+`ref_meta` has the keys `norb`, `nelec`, `fcidump_sha256` (of the FCIDUMP the reference was built
+from), `reference_tag` (None) and `method` (`"rhf"`), as in `uhf-sqd`, and `bit_layout`,
+`qiskit-bitarray-big-endian;meas[i]=q[i];jw:alpha=q[0:norb],beta=q[norb:2norb]`. The
+bitstrings live in the MO basis of the RHF reference of that FCIDUMP.
+
+### Diagonalizing a saved pool
+
+`sampler.saved_samples` lists pools to diagonalize instead of sampling: `file://` URIs or local
+paths, or keys of the `s3-sqd` block, one per walker (walkers past the end of the list use the
+first). The walker then does not load `quantum_source`, and applies no reset mitigation. Before
+any solve, the pool is checked:
+
+- `num_bits` must be `2 x norb`.
+- A pool with `ref_meta` must match the current run's norb, nelec, FCIDUMP sha256 and method;
+  `sampler.allow_pool_mismatch` turns a mismatch into a warning. Another `bit_layout` always stops
+  the run. A pool of `uhf-sqd` (`method="uhf"`) lives in a UHF basis and is refused.
+- A pool without `ref_meta`, as the source wrote them, is accepted with a warning: only its bit
+  count can be checked.
+
+The walker records the pool it read as `saved_samples_path` in the telemetry.
+
+### Checkpoints
+
+With `checkpoint_dir`, each walker writes `ckpt_t<trial>_w<walker>.npz` after every recovery
+step, and a later run that finds it continues with the next step. The design and the checks are
+those of `uhf-sqd`:
+
+- The file holds the whole loop state, the walker's random-generator state included, so a
+  resumed run makes the same draws and reaches the same energies as an uninterrupted one. It also
+  holds the occupancies of the best solve, which seed the next trial, so a walker whose steps were
+  all completed before still hands them on.
+- The file records what it belongs to, and a run with other values refuses it: the samples and how
+  they were obtained, the Hamiltonian (FCIDUMP sha256, electron numbers), the walker's initial
+  occupancies and carryover, `sqd_dim`, `n_batches`, the walker seed, and the solver block's
+  Davidson and carryover settings and `user_args`. The initial occupancies and a device walker's
+  LUCJ parameters are compared to 1e-6 (`rhf_sqd.checkpoint.APPROX_ATOL`). Where the solves run
+  may change.
+- A larger `n_recovery_steps` continues a finished run; a smaller one than the steps already
+  completed is refused.
+- A resumed device walker reads its samples from the pool its checkpoint names and does not sample
+  again; a device walker whose checkpoint names no pool stops before it samples. The telemetry
+  records `resumed_from_checkpoint`.
+- An unreadable file is ignored with a warning. Each write goes through a temporary file of its own
+  and an atomic rename.
 
 ## Differences from the source
 
@@ -148,9 +207,17 @@ The computation of the ported path is the source's. The only changes are these:
 - **The reference is computed in every flow run.** The source persisted it as a Prefect result
   reused by input, which names the FCIDUMP by path.
 - **Reset-mitigation telemetry** adds `reset_test_passed_shots` and `reset_mitigation_fallback`.
+- **The sample pool has a reference record** (`ref_meta`), which the source's RHF path did not
+  write, and saved pools are checked against it.
+- **Saved pools** are selected by `sampler.saved_samples`, not by `quantum_source="saved"` with
+  `options["saved_samples"]`.
+- **Checkpoints** are enabled by `checkpoint_dir`, not `FE4S4_CKPT_DIR`, and differ as in
+  `uhf-sqd`: the source restarted the walker's random generator from its seed and fed the best
+  carryover to the next step, so a resumed source run drew other subspaces than an uninterrupted
+  one; here a resumed run gives the uninterrupted run's energies. The source had no identity
+  check, and sampled again on a resumed device run.
 - **Not ported yet:** orbital optimization between trials (and the 1-RDMs as recovery seeds),
-  saved sample pools, the sample pool of device runs, recovery checkpoints, shot batching, the
-  error-aware layout and the other device options, the CISD seed and the HCI and recombination
+  shot batching, the error-aware layout and the other device options, the CISD seed and the HCI and recombination
   boosters, the initial orbital optimization and CC refresh, and the end-of-walker summary plot.
 
 ## Verification against the source
@@ -178,3 +245,12 @@ bit**:
 - the reference integrals, t2 amplitudes and occupancies.
 
 T0 matches FCI within 2e-12 Eh.
+
+Saved pools and checkpoints were checked the same way, on both systems with the D1 settings and
+a saved pool of 10 000 random shots without a reference record (as the source wrote them):
+
+- the saved-pool run (`sampler.saved_samples`, the source's `quantum_source="saved"`) gives the
+  outputs above bit for bit the same as the source;
+- with `checkpoint_dir` they are the same as without;
+- a run of one recovery step with checkpoints, continued to two steps, makes the same solves and
+  reaches the same energy as a run of two steps.

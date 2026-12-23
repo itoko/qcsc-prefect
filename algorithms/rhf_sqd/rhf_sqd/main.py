@@ -312,6 +312,7 @@ def differential_evolution_trial(
             n_recovery_steps=parameters.n_recovery_steps,
             n_batches=parameters.n_batches,
             sampler_params=parameters.sampler,
+            checkpoint_dir=parameters.checkpoint_dir,
         )
         futs.append(prefect_fut)
 

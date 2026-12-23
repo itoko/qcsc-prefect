@@ -188,10 +188,12 @@ def device_flow(monkeypatch, tmp_path):
     monkeypatch.setattr(
         main, "walker_sqd", SimpleNamespace(submit=lambda **kw: Done(sqd.walker_sqd.fn(**kw)))
     )
-    stored = []
+    pools = []
 
     def save_ndarray(file_prefix, **arrays):
-        stored.append(file_prefix)
+        # The sample pool, and the stored arrays (sqd_data) of each recovery pass.
+        if file_prefix.startswith("raw_samples_"):
+            pools.append(arrays)
         return f"file://{tmp_path}/{file_prefix}.npz"
 
     monkeypatch.setattr(sqd, "save_ndarray", save_ndarray)
@@ -228,7 +230,7 @@ def device_flow(monkeypatch, tmp_path):
         return main.rhf_sqd_de.fn(parameters=parameters)
 
     return SimpleNamespace(
-        run=run, fake=fake, loaded=loaded, telemetry=telemetry, stored=stored, solves=solves
+        run=run, fake=fake, loaded=loaded, telemetry=telemetry, pools=pools, solves=solves
     )
 
 
@@ -256,8 +258,12 @@ def test_one_walker_samples_once_on_the_qpu_and_solves(device_flow):
     assert 0 < passed < SHOTS
     assert row["reset_mitigation_fallback"] is False
     assert row["shot_retention_rate"] == pytest.approx(passed / SHOTS)
-    # The sample pool is not saved in this release; only the SQD arrays are stored.
-    assert "raw_samples_path" not in row and device_flow.stored == ["sqd_data"]
+    assert row["raw_samples_path"].endswith("raw_samples_t00_w0.npz")
+    (pool,) = device_flow.pools
+    assert pool["num_bits"].tolist() == [2 * NORB]
+    assert pool["num_shots"].tolist() == [passed]
+    meta = json.loads(str(pool["ref_meta"][0]))
+    assert (meta["method"], meta["norb"], meta["nelec"]) == ("rhf", NORB, [NELEC, NELEC])
     # The kept shots reached the solver, as one determinant set for both spins.
     assert device_flow.solves
     alpha, beta = device_flow.solves[0]["ci_strings"]

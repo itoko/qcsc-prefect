@@ -170,3 +170,21 @@ def test_the_flow_uses_an_explicit_thread_pool_task_runner():
 
     assert isinstance(main.rhf_sqd_de.task_runner, ThreadPoolTaskRunner)
     assert main.rhf_sqd_de.name == "rhf_sqd_de"
+
+
+def test_the_flow_hands_saved_pools_and_checkpoints_to_every_walker(flow, monkeypatch, tmp_path):
+    fake_solver(monkeypatch)
+    seen = []
+    real = sqd.walker_sqd.fn
+
+    def spy(**kwargs):
+        seen.append((kwargs["sampler_params"].saved_samples, kwargs["checkpoint_dir"]))
+        return real(**{**kwargs, "sampler_params": sqd.SamplerParameters(shots=200)})
+
+    monkeypatch.setattr(main, "walker_sqd", SimpleNamespace(submit=lambda **kw: Done(spy(**kw))))
+    flow(
+        iterations=1,
+        sampler={"shots": 200, "saved_samples": ["file:///pool.npz"]},
+        checkpoint_dir=str(tmp_path / "ckpt"),
+    )
+    assert seen == [(["file:///pool.npz"], str(tmp_path / "ckpt"))] * 4

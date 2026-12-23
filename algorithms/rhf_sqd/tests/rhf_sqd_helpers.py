@@ -18,6 +18,7 @@ from rhf_sqd.flow_params import CircuitParameters, SamplerParameters
 from rhf_sqd.sampling import walker_seed
 
 NORB, NELEC = 6, 3
+SHA = "ab" * 32
 
 
 def ints_to_rows(ints, norb):
@@ -78,6 +79,7 @@ def fake_props(norb=NORB, nelec=NELEC):
         two_body_tensor=np.zeros((norb,) * 4),
         nuclear_repulsion_energy=0.5,
         initial_occupancy=(np.full(norb, nelec / norb), np.full(norb, nelec / norb)),
+        fcidump_sha256=SHA,
     )
 
 
@@ -95,8 +97,8 @@ class Logger:
         self.warnings.append(message % args)
 
 
-def prepare_walker(monkeypatch, *, solver, source=None, saved=None):
-    """Replace the walker's Prefect calls, solver, source and storage."""
+def prepare_walker(monkeypatch, *, solver, source=None, saved=None, real_storage=False):
+    """Replace the walker's Prefect calls, solver, source and (unless ``real_storage``) storage."""
     logger = Logger()
     monkeypatch.setattr(sqd, "get_run_logger", lambda: logger)
     monkeypatch.setattr(sqd.SBDSolverJob, "load", classmethod(lambda cls, name: solver))
@@ -119,7 +121,8 @@ def prepare_walker(monkeypatch, *, solver, source=None, saved=None):
             saved.append((file_prefix, arrays))
         return f"file:///stored/{file_prefix}.npz"
 
-    monkeypatch.setattr(sqd, "save_ndarray", save_ndarray)
+    if not real_storage:
+        monkeypatch.setattr(sqd, "save_ndarray", save_ndarray)
     return logger
 
 
@@ -133,6 +136,9 @@ def run_walker(
     n_batches=1,
     use_reset_mitigation=True,
     ucj_parameter=None,
+    saved_samples=(),
+    allow_pool_mismatch=False,
+    checkpoint_dir=None,
 ):
     return sqd.walker_sqd.fn(
         trial_index=0,
@@ -149,5 +155,10 @@ def run_walker(
         random_seed=1,
         n_recovery_steps=n_steps,
         n_batches=n_batches,
-        sampler_params=SamplerParameters(shots=shots),
+        sampler_params=SamplerParameters(
+            shots=shots,
+            saved_samples=list(saved_samples),
+            allow_pool_mismatch=allow_pool_mismatch,
+        ),
+        checkpoint_dir=checkpoint_dir,
     )
