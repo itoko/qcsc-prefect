@@ -26,6 +26,7 @@ from qcsc_workflow_utility.orbital_opt import (
     rotate_electronic_properties,
 )
 
+from . import viz_hooks
 from .data_io import extend_table_artifact
 from .flow_params import FlowParameters
 from .lucj import initialize_ucj_parameters
@@ -274,6 +275,13 @@ def riken_sqd_de(
             fcidump_file=parameters.fcidump,
         )
 
+    # Experiment hooks (VIZ_INIT_ROT, VIZ_DUMP_DIR, OO_DISABLE; see sbd.viz_hooks).
+    elec_props, viz = viz_hooks.setup(elec_props, parameters, logger)
+    if do_orbital_opt and viz_hooks.oo_disabled():
+        do_orbital_opt = False
+        logger.info("Orbital optimization: disabled by OO_DISABLE=1 (RDMs are still written)")
+    viz.write_meta(parameters, elec_props, oo_method=oo_method, do_orbital_opt=do_orbital_opt)
+
     # We assume heavy-hex topology
     # Orbitals for different spins have connections between every 4th orbital.
     aa_indices = [(p, p + 1) for p in range(elec_props.num_orbitals - 1)]
@@ -320,6 +328,7 @@ def riken_sqd_de(
         # Trial 0 recovers from the HF 1/0 occupancies; every later trial from the previous
         # trial's SQD 1-RDM (rotated with the orbitals if OO runs below).
         elec_props = _carry_sqd_occupancy(elec_props, best_sbd_result, logger, i)
+        viz.record_trial(i, best_sbd_result, elec_props)
 
         logger.info(f"Current best energy = {state.best_energy()} (walker {state.best_index})")
 
@@ -655,6 +664,7 @@ def riken_sqd_de(
                             except Exception:
                                 logger.exception("Trial %d: OO_CHECK failed.", i)
 
+                    viz.record_oo(i, Ua, Ub, e_opt, grad_norm, elec_props)
                     # CC refresh (if needed) is now triggered by stagnation detection above
                     _oo_prediction = {
                         "trial": i,
