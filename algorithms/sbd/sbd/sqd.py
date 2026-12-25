@@ -46,7 +46,17 @@ from .transpile_custom import (
 apply_twirling_patch()
 
 # Convert Addon function into Prefect Task
-recover_configurations = task(_recover_configurations)
+def _recover_configurations_selected(**kwargs):
+    """qiskit_addon_sqd's recover_configurations, or the vectorized one with SQD_FAST_RECOVERY=1
+    (sbd.fast_recovery; same rule and distribution, different random draws)."""
+    if os.environ.get("SQD_FAST_RECOVERY", "0") == "1":
+        from .fast_recovery import recover_configurations_vectorized
+
+        return recover_configurations_vectorized(**kwargs)
+    return _recover_configurations(**kwargs)
+
+
+recover_configurations = task(_recover_configurations_selected, name="recover_configurations")
 
 MODULE_RNG = np.random.default_rng(seed=1333)
 
