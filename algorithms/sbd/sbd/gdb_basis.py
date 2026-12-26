@@ -481,6 +481,45 @@ def make_carry(wf_path, norb: int, rho: float, out_path, *, closure: str = "swap
     return out
 
 
+def determinant_bitstring(a: int, b: int, norb: int) -> str:
+    """(alpha, beta) strings as main_gdb's --initial_determinant_bitstring: spin orbital 2p is
+    alpha p and 2p + 1 beta p (the dets.bin layout of interleave), most significant bit first
+    (sbd::makestring)."""
+    lo, hi = _interleave(np.array([a]), np.array([b]))
+    return format(int(lo[0]) | (int(hi[0]) << 64), f"0{2 * norb}b")
+
+
+def heaviest_present(carry: GdbCarry, da: np.ndarray, db: np.ndarray, max_tries: int = 64):
+    """(alpha, beta, |c|^2) of the heaviest carried determinant that is in the basis (da, db),
+    trying the carried determinants in their |c|^2-descending order; None if none of the first
+    ``max_tries`` is in the basis."""
+    da, db = np.asarray(da), np.asarray(db)
+    for k in range(min(max_tries, len(carry.a))):
+        a, b = int(carry.a[k]), int(carry.b[k])
+        if np.any((da == a) & (db == b)):
+            return a, b, float(carry.c2[k])
+    return None
+
+
+def best_occupancy_determinant(da: np.ndarray, db: np.ndarray, occ_a, occ_b, chunk: int = 1 << 18):
+    """(alpha, beta, score) of the determinant of the basis (da, db) that best matches the
+    occupancies: the largest sum over occupied orbitals of occ_a[p] (alpha) + occ_b[p] (beta).
+    With 1/0 HF occupancies this is the HF determinant whenever it is in the basis."""
+    da, db = np.asarray(da, dtype=np.int64), np.asarray(db, dtype=np.int64)
+    wa, wb = np.asarray(occ_a, dtype=np.float64), np.asarray(occ_b, dtype=np.float64)
+    bits = np.arange(len(wa), dtype=np.int64)
+    best, best_k = -np.inf, -1
+    for s in range(0, len(da), chunk):
+        xa, xb = da[s:s + chunk], db[s:s + chunk]
+        score = (((xa[:, None] >> bits) & 1) @ wa) + (((xb[:, None] >> bits) & 1) @ wb)
+        k = int(np.argmax(score))
+        if score[k] > best:
+            best, best_k = float(score[k]), s + k
+    if best_k < 0:
+        return None
+    return int(da[best_k]), int(db[best_k]), best
+
+
 def load_carry(path) -> GdbCarry:
     with np.load(path) as z:
         spin = {k: z[k] for k in ("strings_a", "weights_a", "strings_b", "weights_b")

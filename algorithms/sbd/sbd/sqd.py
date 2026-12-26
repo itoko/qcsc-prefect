@@ -1378,17 +1378,44 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
         blocks = dict(one_body_tensor_b=elec_props.one_body_tensor_b,
                       two_body_tensor_ab=elec_props.two_body_tensor_ab,
                       two_body_tensor_bb=elec_props.two_body_tensor_bb)
-    sbd_result = asyncio.run(
-        davidson_solver.run(
-            ci_strings=ci_strings,
-            one_body_tensor=elec_props.one_body_tensor,
-            two_body_tensor=elec_props.two_body_tensor,
-            norb=norb,
-            nelec=elec_props.num_electrons,
-            dets=(da, db),
-            **blocks,
+    # GDB_INIT_FROM_CARRY=1: start Davidson from the heaviest carried determinant (in the basis)
+    # instead of the index-aufbau HF one. After large orbital rotations the HF determinant can be
+    # nearly decoupled from the basis; its residual is then below the tolerance and the solve
+    # stops at iteration 0 with the HF energy. The argument is added for this call only.
+    # Without a carry (the first solve of a run), the determinant that best matches the occupancy
+    # seed of the run: HF for the HF seed, the dominant configuration when a run is continued from
+    # the orbitals and 1-RDMs of another (VIZ_INIT_OCC).
+    saved_args = None
+    if os.environ.get("GDB_INIT_FROM_CARRY", "0") == "1" and hasattr(davidson_solver, "user_args"):
+        if carry is not None:
+            pick, how = gdb_basis.heaviest_present(carry, da, db), "the heaviest carried determinant (|c|^2"
+        else:
+            occ = elec_props.initial_occupancy
+            pick, how = gdb_basis.best_occupancy_determinant(da, db, occ[0], occ[1]), "the determinant best matching the occupancies (score"
+        if pick is not None:
+            saved_args = list(davidson_solver.user_args or [])
+            davidson_solver.user_args = saved_args + [
+                "--initial_determinant_bitstring", gdb_basis.determinant_bitstring(pick[0], pick[1], norb)]
+            logger.info("[gdb] trial %d step %d batch %d: Davidson starts from %s = %.4f)",
+                        trial_index, step, batch + 1, how, pick[2])
+        else:
+            logger.info("[gdb] trial %d step %d batch %d: no carried determinant in the basis; "
+                        "Davidson starts from HF", trial_index, step, batch + 1)
+    try:
+        sbd_result = asyncio.run(
+            davidson_solver.run(
+                ci_strings=ci_strings,
+                one_body_tensor=elec_props.one_body_tensor,
+                two_body_tensor=elec_props.two_body_tensor,
+                norb=norb,
+                nelec=elec_props.num_electrons,
+                dets=(da, db),
+                **blocks,
+            )
         )
-    )
+    finally:
+        if saved_args is not None:
+            davidson_solver.user_args = saved_args
     del ci_strings
     origin = dict(a=da, b=db, codes=codes, strings=string_info, spin_strings=spin_strings)
     del da, db
