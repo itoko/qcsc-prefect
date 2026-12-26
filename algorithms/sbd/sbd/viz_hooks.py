@@ -13,6 +13,10 @@ Every hook is off unless its environment variable is set, so a run without them 
     solved in, its energy, RDM-derived quantities and the orbital gradient) and, when orbital
     optimization rotates the integrals, ``oo_XXXX.npz`` (the step) and ``latest_rot.npz`` (the
     orbitals of the next trial, in the ``VIZ_INIT_ROT`` format, to continue a run from).
+``VIZ_DUMP_RDM2=1``
+    With ``VIZ_DUMP_DIR``, also write ``rdm2_XXXX.npz`` per trial: the 2-RDM blocks ``rdm2_aa``,
+    ``rdm2_ab``, ``rdm2_bb`` of the trial in the solver's prqs storage, as float32 (about 20 MB for
+    36 orbitals), in the orbitals of that trial (``U_a`` / ``U_b`` of ``step_XXXX.npz``).
 ``OO_DISABLE=1``
     Keep the solver RDMs (``do_rdm != 0``) but skip orbital optimization, so the orbitals stay
     fixed while ``<S^2>``, the RDMs and the gradient are still recorded.
@@ -234,6 +238,12 @@ class TrajectoryRecorder:
                         self.logger.warning("[viz] trial %d: orbital gradient skipped (%s)",
                                             trial, exc)
         np.savez(self.dir / f"step_{trial:04d}.npz", **data)
+        if (os.environ.get("VIZ_DUMP_RDM2", "0") == "1" and sbd_result is not None
+                and all(r is not None for r in (sbd_result.rdm2, sbd_result.rdm2_ab, sbd_result.rdm2_bb))):
+            np.savez(self.dir / f"rdm2_{trial:04d}.npz",
+                     rdm2_aa=np.asarray(sbd_result.rdm2, dtype=np.float32),
+                     rdm2_ab=np.asarray(sbd_result.rdm2_ab, dtype=np.float32),
+                     rdm2_bb=np.asarray(sbd_result.rdm2_bb, dtype=np.float32), storage="prqs")
         self.logger.info(
             "[viz] trial %d: E=%.10f dim=%s <S^2>=%s |grad|=%s -> %s",
             trial, data["energy"], data.get("gdb_dim", "n/a"),

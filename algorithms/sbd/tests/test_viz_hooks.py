@@ -189,3 +189,28 @@ def test_resolve_path_is_refused(monkeypatch, tmp_path):
     ep, _, _ = _bs_chain()
     with pytest.raises(ValueError, match="oo_resolve_rdms"):
         viz_hooks.setup(ep, SimpleNamespace(oo_resolve_rdms=True), LOG)
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_rdm2_dump_is_opt_in(monkeypatch, tmp_path, flag):
+    ep, _, _ = _bs_chain()
+    norb, nelec = 6, (3, 3)
+    _, civec = fci.direct_uhf.kernel(*_ints(ep), norb, nelec, conv_tol=1e-12)
+    rdms = _solver_rdms(civec, norb, nelec)
+    monkeypatch.delenv("VIZ_INIT_ROT", raising=False)
+    monkeypatch.setenv("VIZ_DUMP_DIR", str(tmp_path / "dump"))
+    monkeypatch.setenv("VIZ_DUMP_RDM2", flag)
+    _, rec = viz_hooks.setup(ep, SimpleNamespace(oo_resolve_rdms=False), LOG)
+    res = SimpleNamespace(
+        energy=-1.0, orbital_occupancies=(np.diag(rdms[0]), np.diag(rdms[1])), rdm1=rdms[0],
+        rdm1_b=rdms[1], rdm2=rdms[2], rdm2_ab=rdms[3], rdm2_bb=rdms[4], gdb_dim=civec.size,
+        spin_square=None,
+    )
+    rec.record_trial(0, res, ep)
+    f = tmp_path / "dump" / "rdm2_0000.npz"
+    assert f.exists() == (flag == "1")
+    if flag == "1":
+        z = np.load(f)
+        assert z["rdm2_ab"].dtype == np.float32 and str(z["storage"]) == "prqs"
+        for k, r in zip(("rdm2_aa", "rdm2_ab", "rdm2_bb"), rdms[2:]):
+            assert np.abs(z[k] - r).max() < 1e-6
