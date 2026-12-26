@@ -1049,11 +1049,14 @@ def walker_sqd(
             net_dim,
         )
 
+        # SQD_SAVE_BITSTRINGS=0 leaves the raw and recovered bitstrings out of this per-step file:
+        # with a pool of millions of shots, compressing them takes minutes per recovery step.
+        _bits = ({} if os.environ.get("SQD_SAVE_BITSTRINGS", "1") == "0"
+                 else dict(raw_bitstrings=raw_bitstrings, recovered_bitstrings=bitstrings))
         report_s3 = save_ndarray(
             file_prefix="sqd_data",
             ucj_parameter=ucj_parameter,
-            raw_bitstrings=raw_bitstrings,
-            recovered_bitstrings=bitstrings,
+            **_bits,
             avg_occupancy=step_occ_a,
             avg_occupancy_b=step_occ_b,
             carryover=step_carryover,
