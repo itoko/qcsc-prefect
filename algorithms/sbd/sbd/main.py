@@ -838,6 +838,13 @@ def differential_evolution_trial(
         int(np.nanargmin(result_energies)) if not np.all(np.isnan(result_energies)) else None
     )
     best_sbd_result = result_sbd_results[best_index] if best_index is not None else None
+    # VIZ_DUMP_DETS: only the recorded (best) walker's determinant file is kept
+    for k, path in enumerate(trial_gdb):
+        if path and k != best_index:
+            try:
+                os.remove(viz_hooks.dets_sibling(path))
+            except FileNotFoundError:
+                pass
 
     return new_state, best_sbd_result
 

@@ -32,6 +32,7 @@ from .np_type_extension import (
 )
 from .solver_job import SBDResult, SBDSolverJob
 from . import gdb_basis
+from . import viz_hooks
 from .prefect_qiskit_patch import apply_twirling_patch
 from .hw_mitigation import apply_measure_flip, flip_bitarray, prepare_isa
 from .transpile_custom import (
@@ -1167,10 +1168,11 @@ def walker_sqd(
             gdb_carry = step_sbd_result.gdb_carry_path
             _keep = {gdb_carry, getattr(best_sbd_result, "gdb_carry_path", None)}
             for _f in [f for f in _gdb_files if f not in _keep]:
-                try:
-                    os.remove(_f)
-                except FileNotFoundError:
-                    pass
+                for _g in (_f, viz_hooks.dets_sibling(_f)):
+                    try:
+                        os.remove(_g)
+                    except FileNotFoundError:
+                        pass
                 _gdb_files.remove(_f)
 
         # Persist checkpoint AFTER updating avg_occ so a resume re-enters at the NEXT step with the
@@ -1206,10 +1208,11 @@ def walker_sqd(
         # only the best step's carried determinants leave this walker
         _best_file = getattr(best_sbd_result, "gdb_carry_path", None)
         for _f in [f for f in _gdb_files if f != _best_file]:
-            try:
-                os.remove(_f)
-            except FileNotFoundError:
-                pass
+            for _g in (_f, viz_hooks.dets_sibling(_f)):
+                try:
+                    os.remove(_g)
+                except FileNotFoundError:
+                    pass
 
     # Comprehensive end-of-walker summary: distinct-string counts, sqd_dim mapping, per-spin
     # probability frequencies, a top-20 table, and a saved top-20 plot. Best-effort; never fails.
@@ -1280,7 +1283,14 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
     sub_kw = dict(seed_cisd=seed_cisd, seed_budget_frac=seed_budget_frac,
                   recomb_boost=recomb_boost, recomb_max_parents=recomb_max_parents)
     spin_strings = None
-    if cfg.cr == "trim" and carry is None and closure == "none":
+    # VIZ_FIXED_DETS (sbd/viz_hooks.py): diagonalize exactly the determinants of a file
+    fixed = viz_hooks.fixed_dets(norb, num_elec)
+    if fixed is not None:
+        da, db, fixed_c, fixed_path = fixed
+        codes = np.zeros(da.size, np.int8)
+        string_info = None
+        detail = f"VIZ_FIXED_DETS {fixed_path}, the basis is not built"
+    elif cfg.cr == "trim" and carry is None and closure == "none":
         # first solve: the product of the alpha and beta string lists the TPB path draws
         ci_a, ci_b = subsample_open_shell(
             bitstring_matrix=bitstrings_post, probabilities=probs_post,
@@ -1387,7 +1397,11 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
     # the orbitals and 1-RDMs of another (VIZ_INIT_OCC).
     saved_args = None
     if os.environ.get("GDB_INIT_FROM_CARRY", "0") == "1" and hasattr(davidson_solver, "user_args"):
-        if carry is not None:
+        if fixed is not None:
+            k = int(np.argmax(np.abs(fixed_c)))
+            pick = (int(da[k]), int(db[k]), float(fixed_c[k] ** 2))
+            how = "the heaviest determinant of VIZ_FIXED_DETS (|c|^2"
+        elif carry is not None:
             pick, how = gdb_basis.heaviest_present(carry, da, db), "the heaviest carried determinant (|c|^2"
         else:
             occ = elec_props.initial_occupancy
@@ -1427,6 +1441,15 @@ def _gdb_solve(cfg, davidson_solver, carry_path, files, *, bitstrings_post, prob
     cinfo = gdb_basis.make_carry(wf_paths, norb, cfg.rho, out, closure=closure, origin=origin)
     del origin
     files.append(out)
+    if viz_hooks.dump_dets_enabled():
+        # VIZ_DUMP_DETS: the solved determinants and coefficients, next to the carried ones; the
+        # recorder moves the file of the recorded solve to VIZ_DUMP_DIR, the others are removed
+        # with their carried-determinant file
+        wa, wb, wc = gdb_basis.read_wf(wf_paths, norb)
+        viz_hooks.write_dets_file(viz_hooks.dets_sibling(out), wa, wb, wc,
+                                  energy_elec=float(sbd_result.energy), norb=norb,
+                                  nelec=num_elec)
+        del wa, wb, wc
     job_dir = os.path.dirname(wf_paths[0])
     for path in [os.path.join(job_dir, "dets.bin"), *wf_paths]:
         try:
