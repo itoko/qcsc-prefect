@@ -183,6 +183,35 @@ def test_oo_disable_flag(monkeypatch):
     assert not viz_hooks.oo_disabled()
 
 
+def test_oo_warmup(monkeypatch):
+    monkeypatch.delenv("VIZ_OO_WARMUP", raising=False)
+    assert viz_hooks.oo_warmup_trials() == 0 and not viz_hooks.oo_held(0)
+    monkeypatch.setenv("VIZ_OO_WARMUP", "")
+    assert viz_hooks.oo_warmup_trials() == 0
+    monkeypatch.setenv("VIZ_OO_WARMUP", "3")
+    assert [viz_hooks.oo_held(i) for i in range(5)] == [True, True, True, False, False]
+    monkeypatch.setenv("VIZ_OO_WARMUP", "0")
+    assert not viz_hooks.oo_held(0)
+    monkeypatch.setenv("VIZ_OO_WARMUP", "3")
+    assert [viz_hooks.oo_first_after_warmup(i) for i in range(5)] == [False, False, False, True, False]
+    monkeypatch.setenv("VIZ_OO_WARMUP", "0")
+    assert not any(viz_hooks.oo_first_after_warmup(i) for i in range(3))
+    for bad in ("-1", "two", "1.5"):
+        monkeypatch.setenv("VIZ_OO_WARMUP", bad)
+        with pytest.raises(ValueError, match="VIZ_OO_WARMUP"):
+            viz_hooks.oo_warmup_trials()
+
+
+def test_main_holds_oo_during_warmup():
+    """The OO block in sbd.main is guarded by viz_hooks.oo_held (no orbital step while held)."""
+    import inspect
+    from sbd import main
+    src = inspect.getsource(main)
+    assert "_oo_held = do_orbital_opt and viz_hooks.oo_held(i)" in src
+    assert "if do_orbital_opt and best_sbd_result is not None and not _oo_held:" in src
+    assert "if _skip_nonbest and not _is_new_best and viz_hooks.oo_first_after_warmup(i):" in src
+
+
 def test_resolve_path_is_refused(monkeypatch, tmp_path):
     monkeypatch.setenv("VIZ_DUMP_DIR", str(tmp_path))
     monkeypatch.delenv("VIZ_INIT_ROT", raising=False)

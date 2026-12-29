@@ -366,7 +366,13 @@ def riken_sqd_de(
         # from an improved orbital basis. Guarded by do_rdm; a hard self-consistency gate checks
         # that the energy rebuilt from the read RDMs (at U=I) matches the solver's Davidson energy
         # before trusting the rotation.
-        if do_orbital_opt and best_sbd_result is not None:
+        _oo_held = do_orbital_opt and viz_hooks.oo_held(i)
+        if _oo_held:
+            logger.info(
+                "Trial %d: orbital optimization held by VIZ_OO_WARMUP=%d "
+                "(orbitals stay fixed; the next trial refines the determinants)",
+                i, viz_hooks.oo_warmup_trials())
+        if do_orbital_opt and best_sbd_result is not None and not _oo_held:
             # Only run OO when this trial produced a new all-time best Davidson energy.
             # A worse RDM drives the orbital gradient in a non-improving direction; skipping
             # OO preserves the current basis until a better state arrives.
@@ -378,7 +384,11 @@ def riken_sqd_de(
                 _rdm_e is not None and _best_e is not None
                 and abs(_rdm_e - _best_e) < 1e-12
             )
-            if _skip_nonbest and not _is_new_best:
+            if _skip_nonbest and not _is_new_best and viz_hooks.oo_first_after_warmup(i):
+                logger.info(
+                    "Trial %d: first orbital step after the VIZ_OO_WARMUP hold; taken although "
+                    "Davidson %.6f did not beat best %.6f", i, _rdm_e, _best_e)
+            elif _skip_nonbest and not _is_new_best:
                 _consecutive_oo_skips += 1
                 _oo_to_lucj = int(os.environ.get("OO_TO_LUCJ", "0"))
                 _stagnation_n = int(os.environ.get("OO_SAT_STAGNATION", "2"))

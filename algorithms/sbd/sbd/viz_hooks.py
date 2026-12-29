@@ -31,6 +31,14 @@ Every hook is off unless its environment variable is set, so a run without them 
 ``OO_DISABLE=1``
     Keep the solver RDMs (``do_rdm != 0``) but skip orbital optimization, so the orbitals stay
     fixed while ``<S^2>``, the RDMs and the gradient are still recorded.
+``VIZ_OO_WARMUP=<n>``
+    Hold the orbital optimization for the first ``n`` trials (trials ``0 .. n-1``): those trials
+    only refine the determinant set and the occupancies in the starting orbitals, so the first
+    orbital step uses a converged wavefunction. The first trial of a job starts without a carried
+    subspace and can lie far above the converged energy; an orbital step from its RDMs can move
+    good starting orbitals away. The first orbital step after the hold (after trial ``n``) is
+    taken even if that trial did not set a new best energy (at fixed orbitals the converged
+    energy only scatters by the recovery noise). Default 0 (no hold).
 
 All orbital matrices are relative to the orbitals of the FCIDUMP the run read: a trial solved
 with ``U_a``, ``U_b`` used the orbitals ``C_fcidump_a @ U_a`` and ``C_fcidump_b @ U_b``.
@@ -61,6 +69,31 @@ _ENV_PREFIXES = ("SBD_", "GDB_", "OO_", "VIZ_", "SQD_", "CR_", "N_RECOVERY", "IT
 def oo_disabled() -> bool:
     """True when ``OO_DISABLE=1`` asks for fixed orbitals with RDM output kept."""
     return os.environ.get("OO_DISABLE", "0") == "1"
+
+
+def oo_warmup_trials() -> int:
+    """Number of leading trials without orbital optimization (``VIZ_OO_WARMUP``, default 0)."""
+    raw = os.environ.get("VIZ_OO_WARMUP", "").strip()
+    if not raw:
+        return 0
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(f"VIZ_OO_WARMUP={raw!r}: expected a non-negative integer") from None
+    if n < 0:
+        raise ValueError(f"VIZ_OO_WARMUP={raw!r}: expected a non-negative integer")
+    return n
+
+
+def oo_held(trial_index: int) -> bool:
+    """True when ``VIZ_OO_WARMUP`` holds the orbital optimization after trial ``trial_index``."""
+    return trial_index < oo_warmup_trials()
+
+
+def oo_first_after_warmup(trial_index: int) -> bool:
+    """True for the trial right after a ``VIZ_OO_WARMUP`` hold (its orbital step is not gated)."""
+    n = oo_warmup_trials()
+    return n > 0 and trial_index == n
 
 
 def dump_dets_enabled() -> bool:
